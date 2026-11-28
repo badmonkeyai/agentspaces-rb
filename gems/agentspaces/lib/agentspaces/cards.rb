@@ -27,9 +27,10 @@ module AgentSpaces
   # Java would not build does not decode here either.
   module Cards
     # How an app connects, a closed set; no kind is tied to an origin.
-    # assembled: a static app assembled from extracted data and served as is,
-    # which reads nothing live.
-    APP_CARD_KINDS = %w[peer fed gateway assembled].freeze
+    # assembled: a composition selected and reviewed before publishing, served
+    # as is; dynamic (v0.1.38): its agent composes the layout per person and
+    # moment from the catalogs its ui lists.
+    APP_CARD_KINDS = %w[peer fed gateway assembled dynamic].freeze   # v0.1.38 adds dynamic
     APP_CARD_SHAPES = %w[web desktop static a2ui].freeze
     APP_CARD_TRANSPORTS = %w[views a2a].freeze
     # idp: the identity provider of whoever runs the host, enforced at its

@@ -3,9 +3,11 @@
 All notable changes to AgentSpaces for Ruby. The five gems share one version,
 which follows the AgentSpaces core.
 
-## Unreleased: 0.6.0
+## 0.7.0 (2026-11-28, with AgentSpaces 0.7.0)
 
-The first release, on SPEC v0.1.33 and wire version 3. Not yet on RubyGems.org.
+Work since the 0.6.0 release, for 0.7.0 (SPEC v0.1.35 to v0.1.38). The gems
+go with the AgentSpaces 0.7.0 release of 2026-11-28 and install from a clone;
+nothing is on RubyGems, and `VERSION` still reads 0.6.0.
 
 ### `agentspaces`
 
@@ -87,6 +89,34 @@ The first release, on SPEC v0.1.33 and wire version 3. Not yet on RubyGems.org.
     `space_claim_hash` and `java_double_strings` drive the text digest, and
     the budgeted get-space and the `PULL_RESP` with `remainder` are the
     golden bodies byte for byte.
+
+- The peer loop runs on deadlines and the monotonic clock (SPEC v0.1.36 and
+  v0.1.37, 2026-11-23).
+  - One deadline-driven loop (`node_loop.rb`) with link, settle, answer and
+    replication parts. It sleeps while idle instead of ticking.
+  - Local periods run on a time source over the monotonic clock. A wall-clock
+    step or a frozen process counts as a wake: it pings the seed and
+    re-checks held takes. Late wakes count in `loop_stats[:late_wakes]`.
+  - A silent seed link is pinged after 45 s and dropped after 2 s of silence.
+    Seeds are dialed 250 ms apart, and failed rounds follow the 5, 10, 20,
+    30 s redial table with jitter. TLS dials time out.
+  - Settle pairing: a displaced holder offers its claim again, and a
+    dial-only peer answers relayed `DIGEST` rounds for displaced entries
+    only, paced per asker.
+  - A process watchdog reports slow or wedged loops. TTLs under 60 s warn,
+    or are refused in strict mode.
+  - Aggregate rounds, MCP and the RubyLLM lease renew on deadlines; the
+    JRuby binding follows the same rules. New `examples/idle-peer`.
+- AgentCard `threads` and AppCard kind `dynamic` (SPEC v0.1.38). The
+  schema reads and checks `threads` (at most 16, all distinct, scopes
+  `exact`, `tree` and `all`) and accepts the kind `dynamic`. A reader
+  before v0.1.38 drops a card that carries either, so this is a flag day.
+
+## 0.6.0
+
+The first release, on SPEC v0.1.33 and wire version 3. Not yet on RubyGems.org.
+
+### `agentspaces`
 
 - SPEC v0.1.32 cards (AppCard origin and formats, 2026-11-09). The schema
   reads `AppCard.origin`, `AppCard.formats`, and `spill` on both card kinds,

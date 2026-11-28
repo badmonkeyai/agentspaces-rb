@@ -254,8 +254,14 @@ class WireEncodingTest < Minitest::Test
   end
 
   def test_the_kinds_are_closed_and_no_kind_is_tied_to_an_origin
-    assert_equal %w[peer fed gateway assembled], Cards::APP_CARD_KINDS
+    assert_equal %w[peer fed gateway assembled dynamic], Cards::APP_CARD_KINDS
     Cards::APP_CARD_KINDS.each { |kind| Schema.check("AppCard", app_card.merge("kind" => kind)) }
+    # SPEC v0.1.38: the dynamic card of the golden vectors decodes and keeps its bytes
+    dynamic_raw = [GOLDEN["app_card_dynamic_cbor"]].pack("H*")
+    dynamic = CBOR.load(dynamic_raw)
+    Schema.check("AppCard", dynamic)
+    assert_equal "dynamic", dynamic["kind"]
+    assert_equal dynamic_raw, CBOR.dump(dynamic).b
     console = app_card.merge("origin" => { "system" => "console", "ref" => "example-console/board", "version" => "" })
     Schema.check("AppCard", console)
     Schema.check("AppCard", console.merge("kind" => "assembled"))

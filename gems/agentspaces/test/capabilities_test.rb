@@ -275,6 +275,28 @@ class CapabilitiesTest < Minitest::Test
     assert_equal "research", found.first.card["actions"].first["name"], "the action carries the resolved card"
   end
 
+  # SPEC §10.6, v0.1.39: the binder writes the input's aspace.reply onto the
+  # answer; an untagged input's answer carries none.
+  def test_a_workers_answer_carries_its_inputs_reply_tag
+    a, b = fleet
+    bound = Binder.new(a).bind(L4::Researcher.new)
+    tasks = Space.new(b, "tasks")
+    tasks.write(L4::Task.new(topic: "tagged", priority: 1), lease: "1m", tags: { "aspace.reply" => "call-7" })
+    tasks.write(L4::Task.new(topic: "plain", priority: 1), lease: "1m")
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 15
+    found = {}
+    while found.size < 2 && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+      b.pull_space("tasks")
+      found = tasks.entries(L4::Finding, limit: 10).to_h { |e| [e.value.topic, e.tags] }
+      sleep 0.1
+    end
+    assert_equal "call-7", found["tagged"]["aspace.reply"]
+    refute found["plain"].key?("aspace.reply")
+  ensure
+    tasks&.close
+    bound&.close
+  end
+
   def test_a_remote_action_from_a_card_is_invoked_through_the_task_space
     a, b = fleet
     bound = Binder.new(a).bind(L4::Researcher.new)
@@ -292,6 +314,62 @@ class CapabilitiesTest < Minitest::Test
                                       result_type: L4::Finding, timeout_seconds: 15)
   ensure
     bound&.close
+  end
+
+  # A card source for RemoteActions.actions: cards held as given.
+  CardSource = Struct.new(:list) do
+    def cards = list
+    def resolve(card) = card
+    def logger = nil
+  end
+
+  def test_an_embabel_action_with_a_space_is_listed_under_its_address_tag
+    card = { "agent" => "zPeer/desk", "description" => "", "actions" => [
+      { "name" => "rebook", "kind" => "embabel-action", "space" => "desk",
+        "consumes" => ["com.acme.Task#v1"], "produces" => ["com.acme.Finding#v1"] },
+      { "name" => "triage(Task)", "kind" => "embabel-action", "space" => "desk",
+        "consumes" => ["com.acme.Task#v1"], "produces" => ["com.acme.Report#v1"] },
+      { "name" => "unplaced", "kind" => "embabel-action",
+        "consumes" => ["com.acme.Task#v1"], "produces" => ["com.acme.Finding#v1"] },
+      { "name" => "plan", "kind" => "local", "space" => "desk",
+        "consumes" => ["com.acme.Task#v1"], "produces" => ["com.acme.Finding#v1"] },
+      { "name" => "research", "kind" => "take", "space" => "tasks",
+        "consumes" => ["com.acme.Task#v1"], "produces" => ["com.acme.Finding#v1"] }
+    ] }
+    found = RemoteActions.actions(CardSource.new([card])).to_h { |a| [a.name, a] }
+    assert_equal ["rebook", "research", "triage(Task)"], found.keys.sort
+    assert_equal({ "aspace.action" => "desk.rebook" }, found["rebook"].tags)
+    assert_equal({ "aspace.action" => "desk.triage" }, found["triage(Task)"].tags)
+    assert_equal({}, found["research"].tags)
+  end
+
+  def test_an_addressed_action_is_invoked_under_its_tags_and_answered_by_reply_tag
+    a, b = fleet
+    desk = Space.new(a, "desk")
+    seen = {}
+    worker = Thread.new do
+      taken = desk.take(L4::Task, tags: { "aspace.action" => "desk.rebook" }, lease: "1m", timeout: "15s")
+      tags = desk.entries(L4::Task, limit: 100).find { |e| e.entry_id == taken.entry_id }.tags
+      seen.merge!(tags)
+      # A result for another call, with matching fields, lands first.
+      desk.write(L4::Finding.new(topic: "storm", summary: "decoy"), lease: "1m",
+                 tags: { "aspace.reply" => "someone-else" })
+      taken.complete(L4::Finding.new(topic: taken.value.topic, summary: "rebooked #{taken.value.topic}"),
+                     lease: "1m", tags: { "aspace.reply" => tags["aspace.reply"] })
+    end
+    action = RemoteActions.actions(CardSource.new([{ "agent" => "zPeer/desk", "description" => "", "actions" => [
+      { "name" => "rebook", "kind" => "embabel-action", "space" => "desk",
+        "consumes" => ["com.acme.L4Task#v1"], "produces" => ["com.acme.L4Finding#v1"] }
+    ] }])).first
+    result = RemoteActions.invoke(b, action, L4::Task.new(topic: "storm", priority: 1),
+                                  result_type: L4::Finding, timeout_seconds: 15)
+    assert_equal L4::Finding.new(topic: "storm", summary: "rebooked storm"), result
+    worker.join(15)
+    # The input names its call and the calling peer.
+    assert_equal b.identity.peer_id, seen["aspace.caller-peer"]
+    assert_equal 32, seen["aspace.reply"].size
+  ensure
+    desk&.close
   end
 
   def test_a_card_without_declared_actions_yields_its_bound_pairs

@@ -3,6 +3,19 @@
 All notable changes to AgentSpaces for Ruby. The five gems share one version,
 which follows the AgentSpaces core.
 
+## Unreleased: 0.8.0
+
+- **Remote actions invoke `embabel-action` (SPEC §10.6, v0.1.35).** `RemoteActions.actions` now lists a declared
+  `embabel-action` that names its space, as well as `take`, with the action's address tags
+  (`aspace.action=<agent>.<action>`, the overload suffix dropped), and `invoke` writes them, so only the addressed
+  implied take claims the input. Embabel actions and, from AgentSpaces 0.8.0, served Spring AI Agent agents can be
+  called from Ruby.
+- **Workers carry the reply tag (SPEC §10.6, v0.1.39).** A take's answer carries its input's `aspace.reply`, on the completion and on every entry of a fork, unless the handler tagged it.
+- **Reply and caller-peer tags.** Every input `invoke` writes carries `aspace.reply=<uuid>` and
+  `aspace.caller-peer=<this peer's id>`. A result that carries a reply tag answers the call only when the tag is the
+  call's; one without is matched on shared fields as before. A served Spring AI Agent takes cancels and answers for
+  the run only from the caller's peer or its own replicas. The Python, TypeScript, Rust and Java helpers do the same.
+
 ## 0.7.0 (2026-11-28, with AgentSpaces 0.7.0)
 
 Work since the 0.6.0 release, for 0.7.0 (SPEC v0.1.35 to v0.1.38). The gems

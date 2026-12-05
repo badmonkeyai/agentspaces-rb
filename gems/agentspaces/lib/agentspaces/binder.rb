@@ -310,14 +310,14 @@ module AgentSpaces
     # nil; each element of an Array on its own (the fork); a Motion proposed
     # in its vote space; a Contribution started on the aggregate; a Tagged
     # written with its tags; any other value written as the next entry.
-    def write_result(bound, clause, result, default_space)
+    def write_result(bound, clause, result, default_space, reply = nil)
       case result
       when nil then nil
       when Array
         result.each do |element|
           raise ArgumentError, "#{bound.name} returned a fork inside a fork" if element.is_a?(Array)
 
-          write_result(bound, clause, element, default_space)
+          write_result(bound, clause, element, default_space, reply)
         end
         nil
       when Motion then move(bound, result)
@@ -332,8 +332,26 @@ module AgentSpaces
         lease = clause.options[:result_lease] || "1h"
         value = result.is_a?(Tagged) ? result.value : result
         check_produces(bound, clause, value)
-        result.is_a?(Tagged) ? target.write(result.value, lease: lease, tags: result.tags) : target.write(result, lease: lease)
+        tags = with_reply(result.is_a?(Tagged) ? result.tags : nil, reply)
+        tags ? target.write(value, lease: lease, tags: tags) : target.write(value, lease: lease)
       end
+    end
+
+    # The tag that addresses a result to one call (SPEC §10.6, v0.1.39): a
+    # worker carries its input's onto the answer.
+    REPLY_TAG = "aspace.reply"
+
+    # A taken entry's aspace.reply, read from the space's state of the entry.
+    def reply_of(space, taken)
+      dto = space.peer.states[taken.entry_id] || {}
+      ((dto["record"] || {})["tags"] || {})[REPLY_TAG]
+    end
+
+    # A result's tags with the input's reply tag, unless the handler set one.
+    def with_reply(tags, reply)
+      return tags if reply.nil?
+
+      { REPLY_TAG => reply }.merge((tags || {}).transform_keys(&:to_s))
     end
 
     def move(bound, motion)
@@ -402,16 +420,19 @@ module AgentSpaces
           next
         end
         begin
+          # the answer carries its input's aspace.reply (SPEC §10.6, v0.1.39)
+          reply = reply_of(space, taken)
           if result.nil? || result.is_a?(Motion) || result.is_a?(Contribution) || result.is_a?(Array) ||
              clause.options[:result_space]
             # The take is finished first: a failed open or fork cannot make
             # a completed task reappear (ISSUE-Motion FR-4).
             taken.complete
-            write_result(bound, clause, result, space)
+            write_result(bound, clause, result, space, reply)
           else
             value = result.is_a?(Tagged) ? result.value : result
             check_produces(bound, clause, value)
-            taken.complete(value, lease: clause.options[:result_lease], tags: result.is_a?(Tagged) ? result.tags : nil)
+            taken.complete(value, lease: clause.options[:result_lease],
+                                  tags: with_reply(result.is_a?(Tagged) ? result.tags : nil, reply))
           end
         rescue StandardError => e
           log(bound, "#{clause.method_name} complete", e)

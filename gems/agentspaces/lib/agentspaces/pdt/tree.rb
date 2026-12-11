@@ -792,6 +792,8 @@ module AgentSpaces
 
       private
 
+      def serves_payload?(sender, ref) = !@peer.respond_to?(:serves_payload?) || @peer.serves_payload?(sender, ref)
+
       def refuse(sender, root, reason)
         count(:tree_requests_refused)
         send_message(sender, Tree.reject(root, Tree::TREE_INDEX, reason))
@@ -833,6 +835,8 @@ module AgentSpaces
 
       def serve_node_want(sender, msg)
         wanted = msg["cids"]
+        # D29d (SPEC 7.5a): a tree root a closed space references goes only to its readers
+        return refuse(sender, wanted.first, Tree::REASON_POLICY) unless wanted.all? { |cid| serves_payload?(sender, cid) }
         return refuse(sender, wanted.first, Tree::REASON_POLICY) if cannot_seal?
 
         found = wanted.filter_map { |cid| @store.get(cid) }
@@ -846,6 +850,7 @@ module AgentSpaces
       # sends the top two levels and closes with END_HAVES_NOT_HELD (S3 of 6.4).
       def serve_tree_want(sender, msg)
         root = msg["root"]
+        return refuse(sender, root, Tree::REASON_POLICY) unless serves_payload?(sender, root) # D29d
         return refuse(sender, root, Tree::REASON_POLICY) if cannot_seal?
         return refuse(sender, root, Tree::REASON_NOT_HELD) unless @store.has?(root)
 

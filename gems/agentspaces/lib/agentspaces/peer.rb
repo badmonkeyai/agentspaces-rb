@@ -87,7 +87,12 @@ module AgentSpaces
 
     attr_reader :identity, :group, :states, :claims, :members, :reachable, :ads, :pipe_handlers, :revocations,
                 :founding, :frames, :ignored_kinds, :malformed_frames, :reconnects, :seed_peer, :resource_hints,
-                :blocks, :relayed_frames, :relay_signals, :clock, :seeds, :logger, :wire_hints, :pending_states
+                :blocks, :relayed_frames, :relay_signals, :clock, :seeds, :logger, :wire_hints, :pending_states,
+                :pulled_spaces
+    # The warrants of a warranted group (SPEC 7.5a, srad/authorization.md
+    # AZ-G-07): nil in a legacy group, which this peer judges and advertises
+    # exactly as before; set by enable_warrants.
+    attr_reader :warrants
     attr_accessor :on_state, :on_claim, :reconnect_interval, :reconnect_window, :pinned_invite,
                   :refresh_seeds, :delegation
     # The self-advertisement's refresh interval (seconds); the keepalive rule
@@ -203,6 +208,7 @@ module AgentSpaces
       @relay_signals = []
       @blocks = {}
       @block_asked = {}
+      init_secrecy
       @reconnect_interval = 5.0
       @reconnect_window = 600.0
       # When the current link was dialed: a link that ends within the
@@ -227,6 +233,7 @@ module AgentSpaces
       @session_frames_sent = 0
       @session_peers = Set.new
       @ttl_floor = TtlFloor.lenient(logger: logger)
+      @warrants = nil
       init_replication(horizon)
       init_settle
       init_loop(watchdog)
@@ -388,6 +395,36 @@ module AgentSpaces
       @node_loop&.wake(:self_ad)
     end
 
+    # Judges this group by its warrants (SPEC 7.5a, srad/authorization.md
+    # AZ-G-07, AZ-J-08): this peer advertises wire.authz=1, carries its grants
+    # under aspace:roles, reads every member's grants and proven delegations,
+    # judges every inbound state and claim per entry (closed until the role
+    # book arrives, D27), and refuses before sending a write, take, completion
+    # or renewal the role book would refuse (Warrants::SpaceAdmissionError).
+    # grant: the configured grant (hint text, file:<path> or env:<NAME>);
+    # grants: RoleGrants in hand; credential_hints: hint keys beside
+    # aspace:join whose delegated credentials prove a delegation: subject
+    # (D25). Only a group with a signed founding (a configured founder or a
+    # verified founding) can be warranted; until the founder is known every
+    # act is refused. Returns the Warrants::Binding.
+    def enable_warrants(grant: nil, grants: [], credential_hints: [])
+      return @warrants unless @warrants.nil?
+
+      held = grants.to_a + Warrants.configured_grants(grant)
+      @warrants = Warrants::Binding.new(self, grants: held, credential_hints: credential_hints)
+      @warrants.drain
+      introduce if @running
+      @warrants
+    end
+
+    # Drops refusal acknowledgements the warrants made, once they moved (AZ-J-07).
+    def forget_acknowledgements(space_id, lines)
+      @state_lock.synchronize do
+        held = @acks[space_id]
+        lines.each { |line| held&.delete(line) }
+      end
+    end
+
     # Writes one signed entry into a replicated space; returns its id. With
     # agent (an AgentIdentity) the entry is the agent's own and stored
     # AGENT_ATTESTED everywhere. Tags travel inside the signed record.
@@ -396,6 +433,8 @@ module AgentSpaces
       if agent && @revocations.refuses?(agent.agent_id, agent.public_raw, nil)
         raise ArgumentError, "#{agent.agent_id} is revoked in this group"
       end
+      # AZ-E-01: a write the role book refuses fails here, before anything is sent
+      @warrants&.require_write(agent.nil? ? @identity.agent(agent_name) : agent.agent_id, space, type_name, tags, value)
 
       payload = CBOR.dump(value)
       payload_ref = nil
@@ -406,7 +445,7 @@ module AgentSpaces
       entry_id, body = Wire.entry_delta(space, @group, type_name, payload, @identity, agent_name, lease_millis,
                                         agent: agent, now_ms: now_ms, tags: tags, payload_ref: payload_ref)
       observe_lease(Derive.space_id_local("#{@group}/#{space}"), lease_millis)
-      send_frame("RUMOR", body)
+      push_space(space, body)
       # The writer holds its own entry too, so a local read sees it at once.
       delta = CBOR.load(CBOR.load(body)["payload"])
       fold_state(delta["state"]) if delta["state"].is_a?(Hash)
@@ -432,6 +471,7 @@ module AgentSpaces
     # RE-L-03; peer_replication.rb).
     def pull_space(space)
       @pulled_spaces << space
+      return pull_gated(space) if gated?(space)
       return pull_space_budgeted(space) if budgeted_partner?
 
       digests = { "space:#{space}" => "".b }
@@ -620,6 +660,7 @@ module AgentSpaces
     def send_addressed(kind, body, to, via: nil)
       relay = relay_for(to)
       return send_frame(kind, body, to) if relay.nil?
+      return if !@warrants.nil? && relay_refused?(kind, body, to, relay, via) # D29c
 
       inner = Wire.encode_frame(Wire.envelope(@group, kind, @identity.peer_id,
                                               Wire.hlc_now(@identity.peer_id, now_ms), body, to), @identity)
@@ -682,9 +723,11 @@ module AgentSpaces
 
     # Decoded values of known live entries of one schema type.
     def find(type_name)
+      reader = @identity.agent("ruby")
       @states.values.filter_map do |dto|
         record = dto["record"] || {}
         next unless record["type"] == type_name && !dto["completed"]
+        next unless @warrants.nil? || @warrants.reads_entry?(reader, dto) # D29h
 
         value_of(dto)&.first
       end
@@ -705,6 +748,8 @@ module AgentSpaces
 
       merge_state(dto)
       stale_offered(dto)
+    ensure
+      @warrants&.drain # a book or grant that counted judges the refused entries again
     end
 
     # Folds one signed claim after validating its bindings, bounds, proof,
@@ -726,6 +771,14 @@ module AgentSpaces
 
       certificate = signed["holderCertificate"] || {}
       return if @revocations.refuses?(claim["holder"], certificate["agentPublicKey"], nil)
+      unless @warrants.nil? || @warrants.admits_claim(entry_id, signed)
+        # SPEC 7.5a, AZ-E-02: the holder may not take this entry; acknowledged, and judged again when the warrants move
+        line = "c:#{entry_id}=#{TextDigest.claim_hash(claim)}"
+        acknowledge(claim["spaceId"], line, [Integer(expires) + Horizon::LAPSED_GRACE_MILLIS,
+                                             now_ms + COLLECTED_ACK_HOLD_MILLIS].max)
+        @warrants.note_acknowledged(claim["spaceId"], line)
+        return
+      end
       # HLC logical counter, 2026-11-08 (Rust team report): the peer drops a
       # claim whose stamp the strict parser refuses. It counts the refusal
       # after verification, once per distinct claim, as Java's mergeClaim does
@@ -762,6 +815,8 @@ module AgentSpaces
       @on_claim&.call(entry_id, winner)
       notify_observers { |o| o.claim_folded(entry_id, winner) }
       wake_fold_waiters
+    ensure
+      @warrants&.drain
     end
 
     def claim_of(entry_id) = @claims[entry_id]&.fetch("claim")
@@ -815,6 +870,14 @@ module AgentSpaces
         acknowledge(record["spaceId"], TextDigest.state_line(entry_id, dto))
         return
       end
+      unless @warrants.nil? || @warrants.admits_state(dto, record)
+        # SPEC 7.5a, AZ-E-02: the warrants refuse the act this state carries (no grant, the posture, a stamp, or no
+        # role book yet, D27). Dropped without a strike, acknowledged, and judged again when the warrants move.
+        @state_lock.synchronize { @pending_states.delete(entry_id) }
+        acknowledge(record["spaceId"], TextDigest.state_line(entry_id, dto))
+        @warrants.note_acknowledged(record["spaceId"], TextDigest.state_line(entry_id, dto))
+        return
+      end
       # HLC logical counter, 2026-11-08 (Rust team report): the peer drops a
       # state whose issue stamp, lease stamp, or signedAt the strict parser
       # refuses. It counts the refusal after verification, once per distinct
@@ -838,6 +901,7 @@ module AgentSpaces
       merged = @state_lock.synchronize do
         previous = @states[entry_id]
         record_signed_state(entry_id, dto) # what a DIGEST answer forwards (peer_answer.rb)
+        note_written(entry_id, dto, previous.nil?) unless @warrants.nil? # D29i, D29d
         @states[entry_id] = previous.nil? ? dto : join(previous, dto)
       end
       note_change unless merged == previous
@@ -941,6 +1005,9 @@ module AgentSpaces
       holder = agent.nil? ? @identity.agent(agent_name) : agent.agent_id
       return nil if @revocations.refuses?(holder, agent&.public_raw, nil)
 
+      # AZ-E-01 and the core's 10.8 item 8: no take right in the space at all fails at once; otherwise an entry the
+      # agent may not take is no candidate
+      @warrants&.require_take(holder, space)
       space_id = space_id_of(space)
       observe_lease(space_id, lease_millis)
       deadline = monotonic + timeout_seconds
@@ -958,6 +1025,8 @@ module AgentSpaces
 
           payload = value.first
           next if matches && !matches.call(payload, record["tags"] || {})
+          # D29h: a candidate is one the agent may take, which it then reads
+          next unless @warrants.nil? || (@warrants.may_take?(holder, dto) && @warrants.reads_entry?(holder, dto))
 
           price = bid.respond_to?(:call) ? Float(bid.call(payload)) : Float(bid)
           # The list above is a snapshot, and each claim before this one waited out a
@@ -974,7 +1043,7 @@ module AgentSpaces
                                   now + lease_millis)
           signed = Wire.signed_claim(claim, @identity, agent)
           @state_lock.synchronize { @claims[entry_id] = Wire.merge_claims(@claims[entry_id], signed) }
-          send_frame("RUMOR", Wire.rumor_body("space:#{space}", "c:#{entry_id}:#{claim['stamp']}", Wire::HOPS,
+          push_space(space, Wire.rumor_body("space:#{space}", "c:#{entry_id}:#{claim['stamp']}", Wire::HOPS,
                                               Wire.claim_delta(entry_id, signed)))
           claimed = true
           sleep(settle_seconds)
@@ -985,7 +1054,10 @@ module AgentSpaces
           # window is nobody's, so a cancel that folded meanwhile leaves the take empty. Only a
           # claim still live wins (SPEC 7.4), as Java and TypeScript judge it: a claim that
           # lapsed during a late wake is free for any taker already.
+          # The winner must be this take's own claim, told apart by its stamp: claims of one holder and
+          # epoch let two takes on one peer both win in the Python client (2026-12-06).
           if winner && winner["holder"] == holder && Integer(winner["epoch"]) == epoch &&
+             winner["stamp"] == claim["stamp"] &&
              winner.fetch("expiresAtMillis", 0).to_i > now_ms &&
              Peer.present?(@states[entry_id] || {})
             # Rule two of the settle guarantee (SPEC 7.4): the holder this
@@ -1041,6 +1113,8 @@ module AgentSpaces
         raise ArgumentError, "#{entry_id} is not held here: it is completed or withdrawn" unless Peer.present?(previous)
 
         require_held(entry_id, agent: agent, holder: holder, epoch: epoch)
+        @warrants&.require_entry((holder || agent&.agent_id || claim_of(entry_id)&.fetch("holder")).to_s, :take, previous,
+                                 "complete")
 
         acknowledgement = acknowledging?(entry_id, holder || agent&.agent_id, epoch)
         dto = Wire.sign_state(previous.merge("completed" => true), @identity, agent, now_ms)
@@ -1050,7 +1124,7 @@ module AgentSpaces
 
         proof = @claims[entry_id]
         note_completed(entry_id, proof && Integer(proof["claim"]["epoch"]), space, acknowledgement)
-        sent = send_frame("RUMOR", Wire.rumor_body("space:#{space}", "d:#{entry_id}", Wire::HOPS,
+        sent = push_space(space, Wire.rumor_body("space:#{space}", "d:#{entry_id}", Wire::HOPS,
                                                    CBOR.dump({ "state" => dto, "claimEntry" => proof ? entry_id : nil,
                                                                "claim" => proof })))
         if acknowledgement
@@ -1105,7 +1179,7 @@ module AgentSpaces
       dto = Wire.sign_state(previous.merge("removes" => union_dots(previous["removes"], previous["adds"])), @identity,
                             agent, now)
       merge_state(dto)
-      send_frame("RUMOR", Wire.rumor_body("space:#{space}", "x:#{entry_id}:#{now}", Wire::HOPS,
+      push_space(space, Wire.rumor_body("space:#{space}", "x:#{entry_id}:#{now}", Wire::HOPS,
                                           CBOR.dump({ "state" => dto, "claimEntry" => nil, "claim" => nil })))
     end
 
@@ -1136,6 +1210,7 @@ module AgentSpaces
         unless Peer.present?(previous)
           raise ArgumentError, "#{entry_id} is completed or withdrawn here, so it is not renewed"
         end
+        @warrants&.require_entry(issuer, :write, previous, "renew") # a renewal follows write ... own (D6)
 
         now = now_ms
         current = Horizon.expiry_of(previous)
@@ -1155,7 +1230,7 @@ module AgentSpaces
         next unless store_over(entry_id, previous, dto)
 
         observe_lease(dto.dig("record", "spaceId"), expiry - Wire.hlc_physical(dto["leaseStamp"]))
-        send_frame("RUMOR", Wire.rumor_body("space:#{space}", "r:#{entry_id}:#{now}", Wire::HOPS,
+        push_space(space, Wire.rumor_body("space:#{space}", "r:#{entry_id}:#{now}", Wire::HOPS,
                                             CBOR.dump({ "state" => dto, "claimEntry" => nil, "claim" => nil })))
         return expiry
       end
@@ -1204,7 +1279,7 @@ module AgentSpaces
       renewed = claim.merge("expiresAtMillis" => expiry)
       proof = Wire.signed_claim(renewed, @identity, agent)
       @state_lock.synchronize { @claims[entry_id] = Wire.merge_claims(@claims[entry_id], proof) }
-      send_frame("RUMOR", Wire.rumor_body("space:#{space}", "c:#{entry_id}:#{renewed['stamp']}:#{now_ms}", Wire::HOPS,
+      push_space(space, Wire.rumor_body("space:#{space}", "c:#{entry_id}:#{renewed['stamp']}:#{now_ms}", Wire::HOPS,
                                           Wire.claim_delta(entry_id, proof)))
       renewed["expiresAtMillis"]
     end
@@ -1252,6 +1327,7 @@ module AgentSpaces
           @seed_peer = sender
           @resource_hints["relay.via"] = sender
           introduce
+          serving_moved unless @warrants.nil? # D29: a closed space served to the seed now gets its round
         end
       end
       maybe_session_hello(sender) if !relayed && sender != @identity.peer_id && !%w[RUMOR SESSION_HELLO].include?(kind)
@@ -1274,6 +1350,9 @@ module AgentSpaces
         handle(inner, relayed: true) if inner && inner["kind"] != "RELAY_FRAME" && accepts?(inner)
       when "BLOCK_WANT"
         want = Wire.decode_body(kind, body)
+        # D29d (SPEC 7.5a): a block a closed space's entry references goes only to its readers
+        return unless serves_payload?(sender, want["cid"])
+
         data = @blocks[want["cid"]]
         send_addressed("BLOCK", Wire.block_body(want["cid"], data), sender) if data
       when "BLOCK"
@@ -1854,6 +1933,11 @@ module AgentSpaces
 
       @members[ad["issuer"]] = ad
       note_member_card(ad)
+      unless @warrants.nil?
+        # AZ-J-01, J-09: the member's grants and the delegations its credentials prove
+        @warrants.on_hints(ad["issuer"], ad["resourceHints"] || {})
+        @warrants.drain
+      end
       if @channel_auth == :session && (ad["resourceHints"] || {})[Session::HINT] == "1"
         @session_peers << ad["issuer"]
       else

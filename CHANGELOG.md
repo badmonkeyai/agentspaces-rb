@@ -5,6 +5,30 @@ which follows the AgentSpaces core.
 
 ## Unreleased: 0.8.0
 
+- **Warrants: roles and permissions in a warranted group (SPEC 7.5a draft, srad/authorization.md phase 2, AZ-G-07,
+  AZ-J-08).** `AgentSpaces::Warrants` reads and writes `RoleBook#v1` and `RoleGrant#v1` strictly, parses the permission
+  grammar, applies the signer rules by standing and encodes the `aspace:roles` hint; every `warrants_*` vector reads as
+  `warrants_cases` says. `Peer#enable_warrants(grant:, grants:, credential_hints:)` opts a group in: the peer
+  advertises `wire.authz=1`, carries its grants under `aspace:roles`, proves `delegation:` subjects from `aspace:join`
+  (D25 signer keys, the delegation expiry), judges every inbound state and claim per entry like the core's
+  `WarrantsAdmission` (closed until the role book arrives, D27), and refuses a write, take, completion or renewal the
+  book would refuse before sending (`Warrants::SpaceAdmissionError`). A group that does not opt in is unchanged on the
+  wire (`warrants_test.rb`).
+- A take wins only when the winning claim is its own, by its stamp, beside holder and epoch, as the Python fix of the same day requires (the race did not reproduce here; `same_holder_takes_test.rb` guards the rule).
+
+- **The fleet model service and session log (srad/model-wire-clients.md MW-01 to MW-09).** The model-wire records
+  (`ModelRequest`, `ModelResponse`, `ModelChunk`, `ModelCancel`, `ModelAttempt`, `ModelUsage`, `ModelUsageTotal`,
+  `ConversationSnapshot`, `SessionRecord`, `SessionEventRecord`, `SessionLock` and the nested `Wire*` records) are
+  `AgentSpaces::ModelWire` entries under the Java schema names, and re-encode every vector of the Java
+  `wire-golden.properties` byte for byte. `AgentSpaces::Models` calls a model another peer serves (`chat`), streams
+  it (`stream`: text and reasoning deltas, a restart when a higher attempt appears, `cancel`, and a `ModelCancel` at
+  the timeout), and takes only answers its `trust:` callback accepts. `AgentSpaces::ModelServer` serves named models
+  from a callable (a whole answer or a stream of deltas), renews its take at a third of the lease, writes a
+  `ModelAttempt`, streams chunks, stops on a cancel from the requesting peer, and completes with the whole response
+  or the failure. `AgentSpaces::Sessions` appends under the `SessionLock` protocol, reads the active view after the
+  newest compaction, deletes, and takes a `turn`. Messages are Hashes (or an earlier `Models::Reply`) that keep
+  every part, so a reasoning part goes back with its provider signature. `gems/agentspaces/bin/model-wire-peer` is
+  the interop peer of the cross-language test.
 - **Remote actions invoke `embabel-action` (SPEC §10.6, v0.1.35).** `RemoteActions.actions` now lists a declared
   `embabel-action` that names its space, as well as `take`, with the action's address tags
   (`aspace.action=<agent>.<action>`, the overload suffix dropped), and `invoke` writes them, so only the addressed

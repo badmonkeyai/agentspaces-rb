@@ -93,12 +93,14 @@ module AgentSpaces
       # Writes the pin of a held tree root; [the pin's terms, the chosen cards].
       def store_for(pdt, root, copies:, lease:, tier: nil, max_price: nil, space: CONTENT_SPACE)
         peer = pdt.peer
-        unless Cids.codec_of(root) == Cids::DAG_CBOR && pdt.store.has?(root) && pdt.store.complete?(root)
+        # a tree this face holds complete; its root is dag-cbor, or raw for a blob of one chunk (the content packs store
+        # test of 2026-12-08: the pin says tree, and stores follow the pin, never the codec)
+        unless pdt.store.has?(root) && pdt.store.complete?(root)
           raise ArgumentError, "tree root #{root} is not complete in this face's store"
         end
 
         bytes = pdt.store.reachable(root).sum { |cid| pdt.store.get(cid).bytesize }
-        sealed = Nodes.kind_of(pdt.store.get(root)) == Nodes::KIND_SN
+        sealed = Cids.codec_of(root) == Cids::DAG_CBOR && Nodes.kind_of(pdt.store.get(root)) == Nodes::KIND_SN
         now = peer.now_ms
         cards = peer.ads.values.filter_map do |e|
           e["ad"] if e["type"] == "AssetCard" && e["ad"].dig("access", "kind") == StoreChooser::KIND &&

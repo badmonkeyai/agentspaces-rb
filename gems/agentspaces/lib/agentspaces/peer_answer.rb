@@ -189,9 +189,20 @@ module AgentSpaces
       texts.keys.sort.each do |stream|
         next unless stream.start_with?("space:")
 
+        space = stream.delete_prefix("space:")
         overhead = (2 * (stream.bytesize + 9)) + 9
-        bytes, left = space_answer(stream.delete_prefix("space:"), texts[stream], cap - used - overhead, deltas.empty?,
-                                   only)
+        serving = gated?(space) ? serving_to(space, sender) : Warrants::Serving::FULL
+        if only.nil? ? !Warrants::Serving.answers?(serving) : serving != Warrants::Serving::FULL
+          # SPEC 7.5a Read secrecy (D29): a closed space's stream is left out toward a member it is not served to,
+          # named nowhere in the answer; a displaced claim's stream is served as any other
+          withhold(only.nil? ? "pull" : "displaced", sender, stream) if holds_space?(space)
+          next
+        end
+        bytes, left = if serving == Warrants::Serving::DELIVER
+                        drop_box_answer(space, texts[stream], cap - used - overhead, deltas.empty?) # D29b
+                      else
+                        space_answer(space, texts[stream], cap - used - overhead, deltas.empty?, only)
+                      end
         next if bytes.nil?
 
         remainder[stream] = left unless remainder.nil?

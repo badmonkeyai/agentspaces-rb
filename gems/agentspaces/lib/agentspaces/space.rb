@@ -341,6 +341,10 @@ module AgentSpaces
     attr_accessor :bid_function
 
     def initialize(peer, name, agent: nil, agent_name: "ruby")
+      # AZ-E-04 (SPEC 7.5a): a peer that may neither read nor write a closed space attaches no replica of it
+      refused = peer.warrants&.refuses_attach(name.to_s)
+      raise Warrants::SpaceAdmissionError, refused unless refused.nil?
+
       @peer = peer
       @name = name.to_s
       @agent = agent
@@ -368,15 +372,19 @@ module AgentSpaces
       self
     end
 
-    # Every live entry matching the template, with its metadata.
+    # Every live entry matching the template, with its metadata. On a
+    # warranted group's closed space only the entries this view's agent may
+    # read (D29h); an agent that may read none is refused at once.
     def entries(type, limit: 100, include_taken: true, **options, &filter)
       template = Template.of(type, **options, &filter)
+      may_read = readable("read")
       now = @peer.now_ms
       found = []
       @peer.states.to_a.each do |entry_id, dto|
         record = dto["record"] || {}
         # completed, or withdrawn by a cancel (core cancel events, 2026-11-09)
         next unless record["type"] == template.schema && mine?(dto) && Peer.present?(dto)
+        next if may_read && !may_read.call(dto) # D29h: an entry this agent may not read
 
         lease = Peer.lease_of(dto)
         next if lease.fetch("expiresAtMillis", 0).to_i <= now
@@ -505,6 +513,24 @@ module AgentSpaces
 
     def inspect = "#<AgentSpaces::Space #{@name}>"
 
+    # The agent this view acts and reads as.
+    def agent_id = @agent.nil? ? @peer.identity.agent(@agent_name) : @agent.agent_id
+
+    # Whether this peer's replica of the space is a drop box (D29b).
+    def drop_box? = @peer.drop_box?(@name)
+
+    # Answers this replica gave a reader as a drop box (D29b).
+    def drop_box_answers = @peer.drop_box_answers(@name)
+
+    # How this replica serves the space to a member now (D29, Warrants::Serving).
+    def serving_to(member) = @peer.serving_to(@name, member)
+
+    # The acknowledgements this replica offers a drop box's writer (D29b, D29i).
+    def acknowledgements_for(member) = @peer.acknowledgements_for(@name, member)
+
+    # The entries this replica holds, whether or not its agent may read them (D29h judges reads per agent).
+    def known_entries = @peer.states.values.count { |dto| mine?(dto) }
+
     # --------------------------------------------------------- observer hooks
 
     def unwatch(key) = @lock.synchronize { @watchers.delete(key) }
@@ -608,6 +634,14 @@ module AgentSpaces
 
     def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
+    # D29h (SPEC 7.5a Read secrecy): nil when this view's agent reads every
+    # entry; else the test of each state. An agent that may read no entry of
+    # the space is refused at once (Warrants::SpaceAdmissionError), counted.
+    def readable(operation) = @peer.warrants&.readable(agent_id, @name, operation)
+
+    # D29h: whether this view's agent may read the entry an event is about.
+    def reads_event?(dto) = @peer.warrants.nil? || @peer.warrants.reads_entry?(agent_id, dto)
+
     def decode_or_nil(template, payload)
       template.decode(payload)
     rescue ArgumentError, TypeError, NoMethodError => e
@@ -637,6 +671,7 @@ module AgentSpaces
         end
         next if wanted && !wanted.include?(kind)
         next unless record["type"] == template.schema && template.matches(payload, tags)
+        next unless reads_event?(dto) # D29h: an event about an entry this view's agent may not read
 
         seen = [record["entryId"], mark || kind]
         next if delivered.include?(seen)

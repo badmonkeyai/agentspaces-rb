@@ -114,6 +114,10 @@ module AgentSpaces
 
       def peer_revoked?(peer_id) = @peers.key?(peer_id)
 
+      # CredentialRevocationRegistry.joinCredentialRevoked: the group revoked
+      # the credential, or the delegation, with this SHA-256.
+      def join_credential_revoked?(credential_hash) = @credentials.key?("JOIN_CREDENTIAL:#{credential_hash.unpack1('H*')}")
+
       # RevocationView.refuses: a newly arriving signature by agent_id is
       # refused when its peer is revoked, or its agent-wide or (given the key)
       # key revocation refuses signing_ms under the freeze rule.

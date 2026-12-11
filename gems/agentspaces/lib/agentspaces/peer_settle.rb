@@ -249,7 +249,17 @@ module AgentSpaces
     # space, addressed to the displaced holder (through the seed when the
     # holder is another member), budgeted only toward a card with wire.ae=2.
     def pull_from_displaced(peer, space)
-      digests = { "space:#{space}" => space_digest_or_empty(space) }
+      text = space_digest_or_empty(space)
+      if gated?(space)
+        # D29: the round names a closed space's stream only toward a member it is served to: FULL with this
+        # replica's digest, COLLECT with the acknowledgements of the member's own entries; else it is not opened
+        case serving_to(space, peer)
+        when Warrants::Serving::FULL then nil
+        when Warrants::Serving::COLLECT then text = acknowledgements_for(space, peer)
+        else return
+        end
+      end
+      digests = { "space:#{space}" => text }
       body = if budgeted_partner?(peer) then Wire.digest_body(digests, budget: @pull_budget)
              else Wire.digest_body(digests)
              end
@@ -382,7 +392,7 @@ module AgentSpaces
         @reoffers_sent += offers.size
       end
       offers.each do |entry_id, signed, space|
-        send_frame("RUMOR", Wire.rumor_body("space:#{space}", "c:#{entry_id}:#{signed['claim']['stamp']}:#{wall}",
+        push_space(space, Wire.rumor_body("space:#{space}", "c:#{entry_id}:#{signed['claim']['stamp']}:#{wall}",
                                             Wire::HOPS, Wire.claim_delta(entry_id, signed)))
       end
       nil

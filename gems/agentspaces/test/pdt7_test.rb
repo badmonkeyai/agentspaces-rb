@@ -759,6 +759,18 @@ class Pdt7Test < Minitest::Test
     assert_includes error.message, "no content store fits"
   end
 
+  # the content packs store test of 2026-12-08: a small blob is one raw node; the pin says tree, as Java's facade says it
+  def test_a_small_blobs_raw_root_is_pinned_as_a_tree
+    _clock, (a, s) = fleet(2)
+    pdt = Pdt.new(a, space: "pdt")
+    root = pdt.store.put("a small file of one chunk".b, Cids::RAW)
+    assert_equal Cids::RAW, Cids.codec_of(root)
+    s.publish_ad("AssetCard", store_card(s))
+    pin, chosen = pdt.store_for(root, copies: 1, lease: 3_600)
+    assert_equal [s.identity.peer_id], chosen.map { |c| c["issuer"] }
+    assert_equal StorePin::KIND_TREE, pin["kind"]
+  end
+
   # ------------------------------------------------------------------ P2-C-02, feature level 1
 
   def test_the_level_two_content_swarm_forms_are_no_messages_of_the_ruby_face_and_strike_nobody

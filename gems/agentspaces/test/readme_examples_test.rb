@@ -108,4 +108,36 @@ class ReadmeExamplesTest < Minitest::Test
     bound&.each(&:close)
     [a, b, chair].each { |p| p&.close }
   end
+
+  def test_call_a_model_keep_a_conversation_serve_a_model
+    # README: 4
+    server_peer, desk = AgentSpaces::Testing::Network.fleet("zReadmeModels", 2)
+    thinker = lambda do |messages, _options, _tools|
+      { text: "Take the ICE 578 (you asked: #{messages.last[:text]})", usage: [3, 5, 8],
+        reasoning: [{ text: "checked the timetable", payload: { provider: "demo", kind: "signature", data: "sig-1" } }] }
+    end
+    server = AgentSpaces::ModelServer.new(server_peer, { "thinker" => thinker }).start
+
+    models = AgentSpaces::Models.new(desk, model: "thinker")
+    reply = models.chat(["Which way to Basel?"])
+    reply.reasoning.first.payload.data # => "sig-1"
+    models.chat(["Which way to Basel?", reply, "And after that?"]) # the reasoning goes back, signature and all
+
+    shown = +""
+    stream = models.stream(["Tell me more"]) { |delta| shown << delta.text if delta.kind == :text }
+    stream.wait.text # => "Take the ICE 578 (you asked: Tell me more)", shown as it arrived
+
+    sessions = AgentSpaces::Sessions.new(desk, models: models)
+    sessions.turn("trip-42", "thinker", "Which way to Basel?")
+    sessions.messages("trip-42").map { |m| m[:role] } # => ["user", "assistant"]
+    # README end
+    assert_equal "sig-1", reply.reasoning.first.payload.data
+    assert_equal "Take the ICE 578 (you asked: Tell me more)", stream.wait.text
+    assert_equal stream.wait.text, shown
+    assert_equal %w[user assistant], sessions.messages("trip-42").map { |m| m[:role] }
+    assert_equal ["sig-1"], sessions.messages("trip-42")[1][:reasoning].map { |p| p[:payload][:data] }
+  ensure
+    server&.stop
+    [server_peer, desk].each { |p| p&.close }
+  end
 end

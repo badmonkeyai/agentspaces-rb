@@ -147,12 +147,16 @@ module AgentSpaces
         end
         next if collected.empty?
 
-        refs = collected.filter_map { |entry_id| @states.delete(entry_id).dig("record", "payloadRef") }
+        gone = collected.map { |entry_id| @states.delete(entry_id) }
+        refs = gone.filter_map { |dto| dto.dig("record", "payloadRef") }
         collected.each do |entry_id|
           @signed_states.delete(entry_id)
           @claims.delete(entry_id)
           @pending_states.delete(entry_id)
+          @writer_states.delete(entry_id) # D29i
+          @drop_acked.delete(entry_id)
         end
+        unbind_payloads(gone) # D29d
         unless refs.empty?
           held = @states.each_value.filter_map { |dto| dto.dig("record", "payloadRef") }.to_set
           refs.each { |ref| @blocks.delete(ref) unless held.include?(ref) }
@@ -447,7 +451,8 @@ module AgentSpaces
         open = @state_lock.synchronize { @budgeted_pulls[stream] }
         next if open.nil?
 
-        if left.zero? || !budgeted_partner?
+        space = stream.delete_prefix("space:")
+        if left.zero? || !budgeted_partner? || (gated?(space) && serving_to(space, pull_partner) != Warrants::Serving::FULL)
           @state_lock.synchronize { @budgeted_pulls.delete(stream) }
         elsif !progressed || open[:sent] >= MAX_PULL_CONTINUATIONS
           @state_lock.synchronize do
@@ -459,7 +464,6 @@ module AgentSpaces
             @budgeted_pulls[stream] = open.merge(sent: open[:sent] + 1, sent_at: now_ms)
             @pull_continuations += 1
           end
-          space = stream.delete_prefix("space:")
           send_frame("DIGEST", Wire.digest_body({ stream => space_digest_or_empty(space) }, budget: @pull_budget))
         end
       end

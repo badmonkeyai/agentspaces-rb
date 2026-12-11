@@ -1,0 +1,413 @@
+# frozen_string_literal: true
+
+# Copyright 2026 Bad Monkey, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+require_relative "test_helper"
+
+# The warrants (SPEC 7.5a, annex I.10; srad/authorization.md phase 2, AZ-G-07,
+# AZ-J-08): every warrants_* vector reads as warrants_cases says, the index
+# judges as Java's WarrantsIndex judges (standing, officers, postures, stamps,
+# D25, the delegation expiry, D27), and a warranted group of in-process Ruby
+# peers refuses a forbidden write locally and at every replica.
+class WarrantsTest < Minitest::Test
+  include GoldenHelpers
+  W = AgentSpaces::Warrants
+  Social = AgentSpaces::Social
+
+  T0 = 1_767_225_600_000 # 2026-01-01T00:00:00Z
+  DAY = 24 * 3600 * 1000
+  GROUP = AgentSpaces::Derive.id("warrants-ruby-test")
+
+  def self.id(seed) = AgentSpaces::Identity.from_seed(OpenSSL::Digest::SHA256.digest(seed))
+
+  FOUNDER = id("f")
+  OFFICER_ID = id("o")
+  STEWARD_ID = id("s")
+  MEMBER_ID = id("m")
+  OTHER_ID = id("x")
+
+  # ---------------------------------------------------------------- the vectors (annex I.10)
+
+  def test_every_permission_text_parses_to_its_canonical_text_and_cbor
+    cases = GOLDEN.fetch("warrants_permission_cases")
+    assert_equal 12, cases.size
+    cases.each do |c|
+      p = W::Permission.parse(c["text"])
+      assert_equal c["canonical"], p.text, c["text"]
+      assert_equal [c["cbor"]].pack("H*"), p.encode, c["text"]
+      assert_equal p, W::Permission.read([c["cbor"]].pack("H*"))
+      assert_equal p, W::Permission.parse(p.text)
+    end
+  end
+
+  def test_every_malformed_text_is_refused_at_its_position
+    GOLDEN.fetch("warrants_permission_malformed").each do |c|
+      refused = assert_raises(W::PermissionSyntaxError) { W::Permission.parse(c["text"]) }
+      assert_equal c["position"], refused.position, c["text"]
+      assert_equal c["expected"], refused.expected, c["text"]
+    end
+  end
+
+  def test_every_record_vector_reads_as_its_case_says
+    founders = W::RoleBook.read(hex("warrants_role_book_cbor"))
+    verdicts = GOLDEN.fetch("warrants_cases").reject { |c| c["record"] == "kind" }.map do |c|
+      data = hex(c["vector"])
+      got = begin
+        if c["record"] == "book"
+          book = W::RoleBook.read(data)
+          assert book.encode == data && book.verifies?, c["vector"]
+          W.book_refusal(book, c["signer"], founders.officers) ? "refused" : "valid"
+        else
+          grant = W::RoleGrant.read(data)
+          assert grant.encode == data && grant.verifies?, c["vector"]
+          now = W.instant_nanos(c["now"]) / 1_000_000
+          W.grant_refusal(grant, c["signer"]) ? "refused" : (grant.live_at?(now) ? "valid" : "expired")
+        end
+      rescue W::Error
+        "undecodable"
+      end
+      assert_equal c["verdict"], got, "#{c['vector']}: #{c['why']}"
+      got
+    end
+    assert_empty %w[valid refused undecodable expired] - verdicts
+    assert_equal 1, founders.officers.size
+    assert_equal W::CLOSED, founders.posture_of("ledger")
+    assert_equal ["subject"], founders.attested_of("chat")
+    assert_nil founders.delegation_keys
+    assert_equal 4, W::RoleBook.read(hex("warrants_role_book_officers_at_cap_cbor")).officers.size
+    trusting = W::RoleBook.read(hex("warrants_role_book_delegation_keys_cbor"))
+    assert_equal 1, trusting.delegation_keys.size
+    assert trusting.trusts_delegation_key?(trusting.delegation_keys.first)
+    revoke = W::RoleGrant.read(hex("warrants_role_grant_revoke_cbor"))
+    worker = W::RoleGrant.read(hex("warrants_role_grant_cbor"))
+    assert revoke.revokes?
+    assert_equal worker.subject, revoke.subject
+    assert_same revoke, [revoke, worker].max_by(&:newest_key)
+  end
+
+  # D36 (2026-12-10): a kind covers a schema name it equals or whose tail
+  # after '.', '$' or '/' it names; a refusal names the schema name by its last
+  # tail, else its full name, else no kind.
+  def test_every_kind_case_covers_and_names_as_it_says
+    kinds = GOLDEN.fetch("warrants_cases").select { |c| c["record"] == "kind" }
+    assert_equal 12, kinds.size
+    kinds.each do |c|
+      p = W::Permission.parse(c["permission"])
+      got = W.covers_kind?(p, c["schemaName"]) ? "covered" : "not-covered"
+      assert_equal c["verdict"], got, "#{c['permission']} on #{c['schemaName']}: #{c['why']}"
+      expected = c["names"]
+      expected.nil? ? assert_nil(W.short_kind(c["schemaName"])) : assert_equal(expected, W.short_kind(c["schemaName"]))
+    end
+    assert_equal %w[covered not-covered], kinds.map { |c| c["verdict"] }.uniq.sort
+  end
+
+  def test_the_roles_hint_carries_the_worker_grant
+    grants = W.read_hint(GOLDEN.fetch("warrants_roles_hint"))
+    assert_equal [W::RoleGrant.read(hex("warrants_role_grant_cbor"))], grants
+    assert_equal GOLDEN["warrants_roles_hint"], W.hint(grants)
+  end
+
+  def test_a_reader_refuses_what_is_not_the_wire_encoding
+    data = hex("warrants_role_grant_cbor")
+    m = W::RoleGrant.read(data).to_map
+    assert_raises(W::Error) { W::RoleGrant.read(cbor(m.to_a.reverse.to_h)) }
+    assert_raises(W::Error) { W::RoleGrant.read(cbor(m.merge("extra" => 1))) }
+    tampered = data.dup
+    tampered.setbyte(tampered.bytesize - 2, tampered.getbyte(tampered.bytesize - 2) ^ 1) # the signature's last byte
+    refute W::RoleGrant.read(tampered).verifies?
+    assert_raises(W::Error) { W.read_hint("#{GOLDEN['warrants_roles_hint']}=") }
+    assert_raises(W::Error) { W::Permission.read(cbor(W::Permission.parse("read jobs").to_map.merge("cond" => {}))) }
+  end
+
+  def test_this_suite_reads_every_warrants_vector
+    keys = GOLDEN.keys.grep(/\Awarrants_/)
+    assert_equal 19, keys.size
+    read = GOLDEN["warrants_cases"].filter_map { |c| c["vector"] } +
+           %w[warrants_permission_cases warrants_permission_malformed warrants_roles_hint warrants_cases]
+    assert_empty keys - read
+  end
+
+  # ---------------------------------------------------------------- the index
+
+  def book(signer = FOUNDER, version: 1, now: T0, **kw)
+    kw[:spaces] ||= { "jobs" => "guarded", "ledger" => "closed", "chat" => ["guarded", ["subject"]] }
+    kw[:roles] ||= { "worker" => ["Takes jobs", ["take jobs any", "write ledger"]],
+                     "poster" => ["Posts as a person", ["write chat stamp subject"]] }
+    W.new_book(signer, GROUP, version, now, **kw)
+  end
+
+  def agent(identity) = identity.agent("ruby")
+
+  def judge(index, who, verb, space, own: false, kind: nil, tags: {}, now: T0)
+    index.judge(agent(who), verb, space, kind, own, tags, now)
+  end
+
+  def test_standing_roots_at_the_founder_and_a_revoked_signer_takes_its_grants_with_it
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book(officers: [W.peer_subject(OFFICER_ID.peer_id)]), T0)
+    officer = W.new_grant(FOUNDER, GROUP, W.peer_subject(OFFICER_ID.peer_id), ["officer"], T0)
+    steward = W.new_grant(OFFICER_ID, GROUP, W.peer_subject(STEWARD_ID.peer_id), ["steward"], T0)
+    worker = W.new_grant(STEWARD_ID, GROUP, W.peer_subject(MEMBER_ID.peer_id), ["worker"], T0)
+    [worker, steward, officer].each { |g| index.offer_grant(g, T0) }
+    assert_equal W::OFFICER, index.standing(OFFICER_ID.peer_id, T0)
+    assert_equal W::STEWARD, index.standing(STEWARD_ID.peer_id, T0)
+    assert_equal %w[member worker], index.roles(agent(MEMBER_ID), T0)
+    assert_equal [W.peer_subject(FOUNDER.peer_id), W.peer_subject(OFFICER_ID.peer_id)], index.officers(T0)
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs").permitted
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(OFFICER_ID.peer_id), [], T0 + 1, version: 2), T0 + 1)
+    assert_equal W::NONE, index.standing(OFFICER_ID.peer_id, T0 + 1)
+    assert_equal W::NONE, index.standing(STEWARD_ID.peer_id, T0 + 1)
+    refused = judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + 1)
+    refute refused.permitted
+    assert_equal "standing", refused.reason
+  end
+
+  def test_postures_kinds_stamps_and_observers
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book, T0)
+    assert judge(index, MEMBER_ID, W::WRITE, "jobs", own: true, kind: "Job#v1").permitted
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", own: true, kind: "Job#v1").permitted
+    others = judge(index, MEMBER_ID, W::TAKE, "jobs", kind: "Job#v1")
+    assert_equal "no-grant", others.reason
+    assert_includes others.explain, "role officer or worker"
+    assert_includes judge(index, MEMBER_ID, W::WRITE, "ledger", own: true).explain, "posture closed"
+    refute judge(index, MEMBER_ID, W::WRITE, "jobs", own: true, kind: W::BOOK_TYPE).permitted
+    assert_equal "stamp", judge(index, MEMBER_ID, W::WRITE, "chat", own: true, tags: { "subject" => "alice" }).reason
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(MEMBER_ID.peer_id), %w[poster worker], T0), T0)
+    assert judge(index, MEMBER_ID, W::WRITE, "chat", own: true, tags: { "subject" => "alice" }).permitted
+    assert judge(index, MEMBER_ID, W::WRITE, "ledger", own: true).permitted
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs").permitted
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(OTHER_ID.peer_id), ["observer"], T0), T0)
+    assert judge(index, OTHER_ID, W::READ, "jobs").permitted
+    refute judge(index, OTHER_ID, W::WRITE, "jobs", own: true).permitted
+    assert_equal ["observer"], index.roles(agent(OTHER_ID), T0)
+    refute W.authorize(index, agent(OTHER_ID), "SPACE_READ", "ledger", T0)
+    assert W.authorize(index, agent(OTHER_ID), "SPACE_READ", "jobs", T0)
+    assert W.authorize(index, agent(FOUNDER), "SPACE_READ", "ledger", T0)
+  end
+
+  # D36: a permission names an IRI schema name by a tail after '/'; the judge
+  # never raises on a kind, and a refusal names it by its last tail.
+  def test_a_namespaced_kind_is_named_by_its_tail_and_the_judge_never_raises
+    finding = "https://example.org/console#Finding"
+    chat = "https://example.org/agentspaces/a2ui/v1/ChatMessage"
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book(spaces: { "findings" => "closed", "lines" => "closed" },
+                          roles: { "analyst" => ["Writes findings", ["write findings/console#Finding own"]],
+                                   "talker" => ["Writes lines", ["write lines/ChatMessage", "take lines/#{chat} any"]],
+                                   "old" => ["Before D36", ["write lines/ChatMessage#v1"]] }), T0)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(MEMBER_ID.peer_id), %w[analyst talker], T0), T0)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(OTHER_ID.peer_id), ["old"], T0), T0)
+    assert judge(index, MEMBER_ID, W::WRITE, "findings", own: true, kind: finding).permitted
+    assert judge(index, MEMBER_ID, W::WRITE, "lines", own: true, kind: chat).permitted
+    assert judge(index, MEMBER_ID, W::TAKE, "lines", kind: chat).permitted
+    old = judge(index, OTHER_ID, W::WRITE, "lines", own: true, kind: chat)
+    refute old.permitted
+    assert_equal "kind", old.reason
+    assert old.explain.start_with?("write lines/ChatMessage own needs role officer or talker"), old.explain
+    none = judge(index, OTHER_ID, W::WRITE, "findings", own: true, kind: finding)
+    refute none.permitted
+    assert none.explain.start_with?("write findings/console#Finding own needs role analyst or officer"), none.explain
+    assert judge(index, OTHER_ID, W::WRITE, "findings", own: true, kind: "a.b,c").explain.start_with?("write findings own needs")
+    assert judge(index, OTHER_ID, W::WRITE, "findings", own: true, kind: "https://example.org/app/").explain
+      .start_with?("write findings/https://example.org/app/ own needs")
+    assert_equal finding, W::Permission.parse("write findings/#{finding}").kind
+  end
+
+  def test_closed_until_the_book_arrives_then_judged_again
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    moved = []
+    index.on_change { moved << true }
+    early = judge(index, MEMBER_ID, W::WRITE, "jobs", own: true)
+    assert_equal "no-book", early.reason
+    assert_includes early.explain, "(D27)"
+    assert judge(index, FOUNDER, W::WRITE, "jobs", own: true).permitted
+    refute W::Admission.new(index).admits_read?(agent(MEMBER_ID), "jobs", T0)
+    steward = W.new_grant(FOUNDER, GROUP, W.peer_subject(STEWARD_ID.peer_id), ["steward"], T0)
+    assert index.judge_record(steward, agent(FOUNDER), T0).counts # D28
+    index.offer_book(book, T0)
+    refute_empty moved
+    assert judge(index, MEMBER_ID, W::WRITE, "jobs", own: true).permitted
+    assert_equal "no-grant", judge(index, MEMBER_ID, W::WRITE, "ledger", own: true).reason
+  end
+
+  def test_a_grant_counts_from_not_before_less_drift_until_not_after_exactly
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book, T0)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(MEMBER_ID.peer_id), ["worker"], T0 + DAY,
+                                  lifetime_ms: DAY), T0)
+    refute judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + DAY - W::MAX_DRIFT_MILLIS - 1).permitted
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + DAY - W::MAX_DRIFT_MILLIS).permitted
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + (2 * DAY) - 1).permitted
+    assert_equal "expired", judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + (2 * DAY)).reason
+  end
+
+  def test_a_steward_signs_no_officer_grant_and_no_sensitive_book
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book, T0)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(STEWARD_ID.peer_id), ["steward"], T0), T0)
+    s = agent(STEWARD_ID)
+    officer = W.new_grant(STEWARD_ID, GROUP, W.peer_subject(MEMBER_ID.peer_id), ["officer"], T0)
+    assert_equal "officer", index.judge_record(officer, s, T0).reason
+    own = W.new_grant(STEWARD_ID, GROUP, W.peer_subject(STEWARD_ID.peer_id), ["steward"], T0)
+    assert_equal "self", index.judge_record(own, s, T0).reason
+    assert_equal "sensitive", index.judge_record(book(STEWARD_ID, version: 2), s, T0).reason
+    plain = book(STEWARD_ID, version: 2, roles: { "worker" => ["Takes jobs", ["take jobs any"]] })
+    assert index.judge_record(plain, s, T0).counts
+    forged = W.new_grant(STEWARD_ID, GROUP, W.peer_subject(MEMBER_ID.peer_id), ["worker"], T0)
+    verdict = index.judge_record(forged, agent(MEMBER_ID), T0)
+    assert verdict.strikes
+    assert_equal "forged", verdict.reason
+  end
+
+  def credential(signer, invite, candidate, not_after)
+    Social.issue_delegated(Social.delegate(signer, GROUP, invite.public_raw, not_after, "test"), invite, candidate)
+  end
+
+  def test_a_delegation_proves_its_subject_until_its_expiry_and_only_while_its_signer_is_trusted
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book, T0)
+    invite = self.class.id("invite")
+    proof = W.proven_delegation(credential(FOUNDER, invite, MEMBER_ID.peer_id, T0 + DAY), MEMBER_ID.peer_id, GROUP,
+                                FOUNDER.peer_id)
+    assert_nil proof.signer_key_hex
+    assert_nil W.proven_delegation(credential(FOUNDER, invite, MEMBER_ID.peer_id, T0 + DAY), OTHER_ID.peer_id, GROUP,
+                                   FOUNDER.peer_id)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, proof.subject, ["worker"], T0, lifetime_ms: 7 * DAY), T0)
+    index.prove_delegations(MEMBER_ID.peer_id, [proof], T0)
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + DAY - 1).permitted
+    expired = judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + DAY)
+    assert_equal "expired", expired.reason
+    assert_includes expired.explain, "delegation"
+    k2 = self.class.id("k2")
+    other = W.proven_delegation(credential(k2, invite, OTHER_ID.peer_id, T0 + DAY), OTHER_ID.peer_id, GROUP,
+                                FOUNDER.peer_id)
+    assert_equal k2.public_raw.unpack1("H*"), other.signer_key_hex
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, other.subject, ["worker"], T0, lifetime_ms: 7 * DAY), T0)
+    index.prove_delegations(OTHER_ID.peer_id, [other], T0)
+    untrusted = judge(index, OTHER_ID, W::TAKE, "jobs")
+    assert_equal "standing", untrusted.reason
+    assert_includes untrusted.explain, "delegationKeys"
+    index.offer_book(book(version: 2, delegation_keys: [k2.public_raw.unpack1("H*")]), T0)
+    assert judge(index, OTHER_ID, W::TAKE, "jobs").permitted
+    index.offer_book(book(version: 3), T0)
+    refute judge(index, OTHER_ID, W::TAKE, "jobs").permitted
+  end
+
+  # ---------------------------------------------------------------- a warranted group of Ruby peers
+
+  # A fleet peer whose founder is configured.
+  class FleetPeer < AgentSpaces::Testing::NetPeer
+    def initialize(network, identity, clock)
+      super(network, GROUP, clock: clock, identity: identity)
+      @configured_founder = FOUNDER.peer_id
+    end
+  end
+
+  def fleet(*identities, warranted: true)
+    network = AgentSpaces::Testing::Network.new
+    clock = AgentSpaces::Testing::TestClock.new(T0)
+    peers = identities.map { |i| FleetPeer.new(network, i, clock) }
+    peers.each(&:enable_warrants) if warranted
+    peers.each(&:introduce)
+    [network, clock, peers]
+  end
+
+  def teardown
+    AgentSpaces::Peer.live.each_value { |p| p.close if p.is_a?(FleetPeer) && !p.closed? }
+  end
+
+  def test_a_legacy_group_advertises_and_judges_nothing_new
+    _, _, (f, m) = fleet(FOUNDER, MEMBER_ID, warranted: false)
+    refute f.wire_hints.key?(W::AUTHZ_HINT)
+    entry = m.write_entry("ledger", "Note#v1", { "text" => "anything" })
+    assert f.states.key?(entry)
+    assert_nil (f.members[m.identity.peer_id]["resourceHints"] || {})[W::AUTHZ_HINT]
+  end
+
+  def test_a_forbidden_write_is_refused_locally_and_by_every_replica
+    _, _, (f, m, x) = fleet(FOUNDER, MEMBER_ID, OTHER_ID)
+    assert_equal W::AUTHZ_HINT_VALUE, f.members[m.identity.peer_id]["resourceHints"][W::AUTHZ_HINT]
+    error = assert_raises(W::SpaceAdmissionError) { m.write_entry("jobs", "Job#v1", { "n" => 1 }) }
+    assert_includes error.message, "no counted role book"
+    counted = f.warrants.write_book(spaces: { "jobs" => "guarded", "ledger" => "closed" },
+                                    roles: { "worker" => ["Takes jobs", ["take jobs any"]] })
+    [f, m, x].each { |p| assert_equal counted, p.warrants.book }
+    job = m.write_entry("jobs", "Job#v1", { "n" => 1 })
+    assert f.states.key?(job)
+    assert x.states.key?(job)
+    error = assert_raises(W::SpaceAdmissionError) { m.write_entry("ledger", "Note#v1", { "text" => "forged" }) }
+    assert_includes error.message, "posture closed"
+    assert_raises(W::SpaceAdmissionError) { m.take_entry("ledger", "Note#v1", timeout_seconds: 0.01) }
+    # a spoiler that bypasses its own check: every honest replica drops all of its writes, without a strike
+    saved = m.warrants
+    m.instance_variable_set(:@warrants, nil)
+    bypassed = Array.new(20) { |n| m.write_entry("ledger", "Note#v1", { "text" => "forged #{n}" }) }
+    m.instance_variable_set(:@warrants, saved)
+    assert(bypassed.none? { |e| f.states.key?(e) || x.states.key?(e) })
+    assert(bypassed.all? { |e| m.states.key?(e) })
+    assert_equal 20, f.warrants.index.refusals.count("ledger", "write", "no-grant")
+    # an inbound claim on another's job is refused without a grant, and counts with one
+    holder = agent(OTHER_ID)
+    claim = AgentSpaces::Wire.signed_claim(
+      AgentSpaces::Wire.take_claim(job, m.states[job]["record"]["spaceId"], 1, "#{T0}:0:#{holder}", holder, 0.0,
+                                   T0 + 60_000), OTHER_ID
+    )
+    f.fold_claim(job, claim)
+    assert_nil f.claim_of(job)
+    f.warrants.grant(W.peer_subject(OTHER_ID.peer_id), ["worker"])
+    refute_nil f.claim_of(job), "the refused claim is judged again when the grant counts"
+    assert x.warrants.permits?(W::TAKE, "jobs")
+    assert_includes x.warrants.roles, "worker"
+  end
+
+  def test_a_replica_without_the_book_holds_nothing_until_it_arrives
+    network, clock, (f, m) = fleet(FOUNDER, MEMBER_ID)
+    f.warrants.write_book(spaces: { "jobs" => "guarded" })
+    job = m.write_entry("jobs", "Job#v1", { "n" => 1 })
+    book_state = f.states.values.find { |d| d["record"]["type"] == W::BOOK_TYPE }
+    late = FleetPeer.new(network, self.class.id("late"), clock)
+    late.enable_warrants
+    late.warrants.learn("jobs")
+    late.fold_state(m.states[job]) # the member's write reaches the late replica before the book
+    refute late.states.key?(job)
+    assert_equal 1, late.warrants.index.refusals.count("jobs", "write", "no-book")
+    late.fold_state(book_state)
+    assert late.states.key?(job), "judged again once the book counts (D27)"
+    assert_operator late.warrants.refused_judged_again, :>=, 1
+  end
+
+  def test_a_hinted_grant_and_a_proven_delegation_count_at_every_replica
+    invite = self.class.id("invite-2")
+    cred = credential(FOUNDER, invite, MEMBER_ID.peer_id, T0 + DAY)
+    subject = W.proven_delegation(cred, MEMBER_ID.peer_id, GROUP, FOUNDER.peer_id).subject
+    hinted = W.new_grant(FOUNDER, GROUP, subject, ["worker"], T0)
+    network = AgentSpaces::Testing::Network.new
+    clock = AgentSpaces::Testing::TestClock.new(T0)
+    f = FleetPeer.new(network, FOUNDER, clock)
+    m = FleetPeer.new(network, MEMBER_ID, clock)
+    m.resource_hints[Social::HINT_KEY] = cred
+    f.enable_warrants
+    m.enable_warrants(grant: W.hint([hinted]))
+    assert_equal W.hint([hinted]), m.resource_hints[W::ROLES_HINT]
+    f.introduce
+    m.introduce
+    f.warrants.write_book(spaces: { "jobs" => "guarded" }, roles: { "worker" => ["Takes jobs", ["take jobs any"]] })
+    assert_equal %w[member worker], f.warrants.index.roles(agent(MEMBER_ID), T0)
+    assert_equal %w[member worker], m.warrants.roles
+    clock.advance(DAY) # the delegation expires: the hinted grant names a subject the member no longer proves
+    assert_equal ["member"], f.warrants.index.roles(agent(MEMBER_ID), T0 + DAY)
+  end
+end

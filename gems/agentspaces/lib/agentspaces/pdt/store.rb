@@ -28,6 +28,11 @@ module AgentSpaces
       def initialize
         @nodes = {}
         @pins = Hash.new(0)
+        # The roots found complete: nodes only arrive until one is removed, so a complete root stays
+        # complete until then. The PDT duty asks held? of every live head on each run (event-driven
+        # PDT, srad/agentspaces-pdt.md §10.3c), which walked the whole tree every time.
+        @complete = {}
+        @removals = 0 # a walk that a removal overlapped caches nothing
         @lock = Mutex.new
       end
 
@@ -56,7 +61,13 @@ module AgentSpaces
         cid
       end
 
-      def remove(cid) = @lock.synchronize { @nodes.delete(cid) }
+      def remove(cid)
+        @lock.synchronize do
+          @complete.clear
+          @removals += 1
+          @nodes.delete(cid)
+        end
+      end
 
       def cids = @lock.synchronize { @nodes.keys }
 
@@ -98,6 +109,8 @@ module AgentSpaces
         (pinned + extra_roots).each { |root| reachable(root).each { |c| keep[c] = true } }
         removed = 0
         @lock.synchronize do
+          @complete.clear
+          @removals += 1
           @nodes.keys.each do |cid|
             next if keep[cid]
 
@@ -114,7 +127,14 @@ module AgentSpaces
       # The CIDs a root reaches that the store lacks.
       def missing(root) = walk(root)[1]
 
-      def complete?(root) = missing(root).empty?
+      def complete?(root)
+        removals = @lock.synchronize { @complete.key?(root) ? nil : @removals }
+        return true if removals.nil?
+        return false unless missing(root).empty?
+
+        @lock.synchronize { @complete[root] = true if removals == @removals }
+        true
+      end
 
       # How many nodes under a root are held.
       def held_under(root) = reachable(root).size

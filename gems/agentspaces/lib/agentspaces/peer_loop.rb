@@ -52,7 +52,8 @@ module AgentSpaces
     # and the TTL a 0.6.0 Java member judges this peer by.
     KEEPALIVE_TTL = 30.0
     # Java's probe period and quiet stretch, for the probe cycle a group of
-    # this size runs (GroupMembership.Config defaults, MAX_QUIET_STRETCH).
+    # this size runs (GroupMembership.Config defaults; DEFAULT_QUIET_STRETCH,
+    # two doublings: a factor of 4).
     PROBE_INTERVAL = 1.0
     QUIET_STRETCH = 4
     # A change of more than this in wall minus monotonic is a wall step (TS-6).

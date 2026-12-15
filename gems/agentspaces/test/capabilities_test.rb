@@ -281,7 +281,9 @@ class CapabilitiesTest < Minitest::Test
     a, b = fleet
     bound = Binder.new(a).bind(L4::Researcher.new)
     tasks = Space.new(b, "tasks")
-    tasks.write(L4::Task.new(topic: "tagged", priority: 1), lease: "1m", tags: { "aspace.reply" => "call-7" })
+    tasks.write(L4::Task.new(topic: "tagged", priority: 1), lease: "1m",
+                tags: { "aspace.reply" => "call-7", "aspace.correlation" => "desk:e-1/desk/research/1",
+                        "aspace.input" => "abc123" })
     tasks.write(L4::Task.new(topic: "plain", priority: 1), lease: "1m")
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 15
     found = {}
@@ -291,7 +293,11 @@ class CapabilitiesTest < Minitest::Test
       sleep 0.1
     end
     assert_equal "call-7", found["tagged"]["aspace.reply"]
+    # the step tags ride along (SPEC §10.6 step tags; SCU-S-10)
+    assert_equal "desk:e-1/desk/research/1", found["tagged"]["aspace.correlation"]
+    assert_equal "abc123", found["tagged"]["aspace.input"]
     refute found["plain"].key?("aspace.reply")
+    refute found["plain"].key?("aspace.correlation")
   ensure
     tasks&.close
     bound&.close
@@ -368,6 +374,36 @@ class CapabilitiesTest < Minitest::Test
     # The input names its call and the calling peer.
     assert_equal b.identity.peer_id, seen["aspace.caller-peer"]
     assert_equal 32, seen["aspace.reply"].size
+  ensure
+    desk&.close
+  end
+
+  # SPEC §10.6, refused calls: a worker whose rule gate refused its result
+  # answers Refused under the call's reply tag; the invoker raises
+  # RemoteRefused at once instead of waiting out its timeout.
+  def test_a_refused_call_fails_at_once_with_the_refusal
+    a, b = fleet
+    desk = Space.new(a, "desk")
+    worker = Thread.new do
+      taken = desk.take(L4::Task, lease: "1m", timeout: "15s")
+      tags = desk.entries(L4::Task, limit: 100).find { |e| e.entry_id == taken.entry_id }.tags
+      taken.complete(RemoteActions::Refused.new(v: 1, unit: "r1", key: "storm", kind: "approval-mismatch",
+                                                reason: "the approval was for another entry"),
+                     lease: "1m", tags: { "aspace.reply" => tags["aspace.reply"] })
+    end
+    action = RemoteActions.actions(CardSource.new([{ "agent" => "zPeer/desk", "description" => "", "actions" => [
+      { "name" => "rebook", "kind" => "take", "space" => "desk",
+        "consumes" => ["com.acme.L4Task#v1"], "produces" => ["com.acme.L4Finding#v1"] }
+    ] }])).first
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    error = assert_raises(RemoteActions::RemoteRefused) do
+      RemoteActions.invoke(b, action, L4::Task.new(topic: "storm", priority: 1), result_type: L4::Finding,
+                                                                                    timeout_seconds: 20)
+    end
+    assert_equal "approval-mismatch", error.refused.kind
+    assert_equal "r1", error.refused.unit
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 15, "failed at once"
+    worker.join(15)
   ensure
     desk&.close
   end

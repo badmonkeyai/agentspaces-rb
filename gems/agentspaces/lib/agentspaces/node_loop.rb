@@ -41,6 +41,12 @@ module AgentSpaces
   #
   # On a virtual time source (VirtualTime) the loop starts no thread: a test
   # calls run_due, or advance, which runs every deadline at its own instant.
+  #
+  # A backstop sweep that finds work is counted per duty (backstop_found), as
+  # Java's NodeLoop counts backstopFound (srad/agentspaces-event-loop.md
+  # EL-Q-REL-03, §10.47): a run the sweep alone asked for that returned an
+  # earlier deadline than the one the loop held, or that did work of its own
+  # due before it (NodeLoop.found_overdue), means a wake went missing.
   class NodeLoop
     # The longest the loop sleeps whatever its next due (decision 3: the
     # reference implementation's backstop after its phase-6 audit). A
@@ -50,12 +56,20 @@ module AgentSpaces
     THROWS_BEFORE_BACKOFF = 3
     # A run past this long is slow: counted and named, not a detection.
     SLOW_RUN = 0.1
+    # The slack before a swept duty's earlier deadline counts as a find: 1 ms,
+    # plus 1/2000 of the time since the held deadline was set (Java's
+    # MISSED_SLACK_NANOS and SLEW_DIVISOR), so the clocks' jitter is no find.
+    MISSED_SLACK = 0.001
+    SLEW_DIVISOR = 2000.0
+    # The thread-local slot found_overdue writes during a duty's run.
+    OVERDUE_KEY = :agentspaces_loop_overdue
 
     Duty = Struct.new(:name, :kind, :block, :due, :asked, :throws, :backoff, :held_until, :in_run, :runs, :slow,
-                      :last_error, keyword_init: true)
+                      :last_error, :due_set_at, keyword_init: true)
 
     attr_reader :name, :time, :generation, :runs, :wakes, :timer_wakes, :backstop_runs, :throws_total, :reinits,
-                :run_started_at, :running_duty, :armed_at, :wake_raised_at, :thread, :escalated, :detections
+                :run_started_at, :running_duty, :armed_at, :wake_raised_at, :thread, :escalated, :detections,
+                :backstop_at
     attr_accessor :on_turn, :logger, :watchdog
 
     def initialize(name, time:, logger: nil, backstop: BACKSTOP)
@@ -75,6 +89,7 @@ module AgentSpaces
       @throws_total = 0
       @reinits = []
       @detections = Hash.new(0)
+      @backstop_found = Hash.new(0)
       @run_started_at = nil
       @running_duty = nil
       @armed_at = nil
@@ -97,11 +112,32 @@ module AgentSpaces
 
       @lock.synchronize do
         @duties[name] = Duty.new(name: name, kind: kind, block: block, due: nil, asked: true, throws: 0, backoff: 0.0,
-                                 held_until: nil, in_run: false, runs: 0, slow: 0, last_error: nil)
+                                 held_until: nil, in_run: false, runs: 0, slow: 0, last_error: nil, due_set_at: nil)
       end
       signal
       self
     end
+
+    # Removes a duty (a participant leaving the loop, as closing Java's
+    # DueWork.Registration does). A run of it already under way finishes.
+    def remove(name)
+      @lock.synchronize { @duties.delete(name) }
+      self
+    end
+
+    # Called from inside a duty's run: the run just did work of its own that
+    # was due at due (monotonic seconds), judged from inputs no wake covers
+    # (Java's NodeLoop.foundOverdue, §10.47). When the run was a backstop
+    # sweep and the loop held a later deadline, the sweep counts as one that
+    # found work. Outside a run it does nothing.
+    def self.found_overdue(due)
+      current = Thread.current[OVERDUE_KEY]
+      Thread.current[OVERDUE_KEY] = due if current.nil? || due < current
+    end
+
+    # Backstop sweeps that found work, by duty name: each one a wake that
+    # went missing (Java's backstopFound).
+    def backstop_found = @lock.synchronize { @backstop_found.dup }
 
     def duty_names = @lock.synchronize { @duties.keys }
 
@@ -137,9 +173,14 @@ module AgentSpaces
       # the loop.
       sweep = @backstop_at.nil? || now >= @backstop_at
       @on_turn&.call(now, late)
+      swept = nil
       @lock.synchronize do
         @runs += 1
-        @backstop_runs += 1 if sweep && !@backstop_at.nil?
+        if sweep && !@backstop_at.nil?
+          @backstop_runs += 1
+          # the duties only this sweep asks: neither asked by a wake nor due
+          swept = @duties.each_value.reject { |d| d.asked || (!d.due.nil? && d.due <= now) }.map(&:name)
+        end
         @duties.each_value { |d| d.asked = true } if sweep
         @wake_raised_at = nil
       end
@@ -147,7 +188,7 @@ module AgentSpaces
       @duties.values.each do |duty|
         break unless generation == @generation
 
-        run_duty(duty, now, generation) if claim(duty, now)
+        run_duty(duty, now, generation, swept_only: swept&.include?(duty.name)) if claim(duty, now)
       end
       next_due = earliest_due
       @armed_at = next_due.nil? ? @backstop_at : [next_due, @backstop_at].min
@@ -163,7 +204,9 @@ module AgentSpaces
       run_due if @armed_at.nil?
       spins = 0
       while remaining.positive?
-        step = [[@armed_at - @time.mono, 0.0].max, remaining].min
+        # a duty asked since the last run (a wake) runs at once, as the loop thread would
+        target = [@armed_at, earliest_due].compact.min
+        step = [[target - @time.mono, 0.0].max, remaining].min
         spins = step.zero? ? spins + 1 : 0
         raise "loop #{@name}: a duty is due again at once, #{spins} runs without time passing" if spins > 1000
 
@@ -221,7 +264,7 @@ module AgentSpaces
       @lock.synchronize do
         { runs: @runs, wakes: @wakes, timer_wakes: @timer_wakes, generation: @generation,
           throws: @throws_total, reinits: @reinits.size, detections: @detections.dup,
-          backstop_runs: @backstop_runs,
+          backstop_runs: @backstop_runs, backstop_found: @backstop_found.dup,
           slow: @duties.transform_values(&:slow).reject { |_, v| v.zero? },
           duties: @duties.transform_values { |d| { due: d.due, runs: d.runs, throws: d.throws } } }
       end
@@ -320,9 +363,14 @@ module AgentSpaces
       end
     end
 
-    def run_duty(duty, now, generation)
+    def run_duty(duty, now, generation, swept_only: false)
       real_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       next_due = nil
+      held = duty.due
+      outer = Thread.current[OVERDUE_KEY] # a nested run's report stays with its own duty
+      Thread.current[OVERDUE_KEY] = nil
+      threw = false
+      reported = nil
       begin
         next_due = duty.block.call(now)
         @lock.synchronize do
@@ -331,14 +379,21 @@ module AgentSpaces
           duty.held_until = nil
         end
       rescue StandardError => e
+        threw = true
         next_due = throw_of(duty, now, e)
       ensure
+        reported = Thread.current[OVERDUE_KEY]
+        Thread.current[OVERDUE_KEY] = outer
         took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - real_start
         @lock.synchronize do
           duty.in_run = false
           duty.runs += 1
           duty.slow += 1 if took > SLOW_RUN
+          if swept_only && !threw && duty.backoff.zero? && found?(duty, held, next_due, reported, now)
+            @backstop_found[duty.name] += 1
+          end
           duty.due = next_due.nil? ? nil : Float(next_due)
+          duty.due_set_at = now
           if generation == @generation
             @running_duty = nil
             @run_started_at = nil
@@ -349,6 +404,16 @@ module AgentSpaces
         signal unless generation == @generation
       end
       announce_health
+    end
+
+    # Whether a run the backstop sweep alone asked for found work (Java's
+    # NodeLoop: the sweep returned a deadline earlier than the one held, or the
+    # duty reported overdue work due before it). Called under @lock.
+    def found?(duty, held, next_due, reported, now)
+      slack = MISSED_SLACK + ([now - (duty.due_set_at || now), 0.0].max / SLEW_DIVISOR)
+      earlier = !next_due.nil? && (held.nil? || next_due < held - slack)
+      overdue = !reported.nil? && (held.nil? || reported < held - slack)
+      earlier || overdue
     end
 
     def throw_of(duty, now, error)

@@ -759,7 +759,9 @@ module AgentSpaces
     # counter. HLC round six, 2026-11-08 (F1, F3): a claim that does not hold
     # to SpaceWire.SignedClaim (a TakeClaim in record order whose numbers have
     # their declared types) is undecodable and counts in deltas_undecodable.
-    def fold_claim(entry_id, signed)
+    # arriving: the verified record of a state merging now, when this replica does not hold the entry yet; the take is
+    # then judged by that record's writer (D50).
+    def fold_claim(entry_id, signed, arriving: nil)
       return count_undecodable unless decodes?("SpaceWire.SignedClaim", signed)
 
       claim = signed["claim"]
@@ -771,8 +773,9 @@ module AgentSpaces
 
       certificate = signed["holderCertificate"] || {}
       return if @revocations.refuses?(claim["holder"], certificate["agentPublicKey"], nil)
-      unless @warrants.nil? || @warrants.admits_claim(entry_id, signed)
-        # SPEC 7.5a, AZ-E-02: the holder may not take this entry; acknowledged, and judged again when the warrants move
+      unless @warrants.nil? || @warrants.admits_claim(entry_id, signed, arriving)
+        # SPEC 7.5a, AZ-E-02: the holder may not take this entry; acknowledged, and judged again when the warrants move.
+        # D50: a take of an entry not held here waits for its record, acknowledged the same way
         line = "c:#{entry_id}=#{TextDigest.claim_hash(claim)}"
         acknowledge(claim["spaceId"], line, [Integer(expires) + Horizon::LAPSED_GRACE_MILLIS,
                                              now_ms + COLLECTED_ACK_HOLD_MILLIS].max)
@@ -795,7 +798,7 @@ module AgentSpaces
       observed = (current || {}).fetch("epoch", 0).to_i
       return if epoch > observed + Wire::MAX_CLAIM_EPOCH_JUMP || expires > now_ms + Wire::MAX_CLAIM_HOLD_MILLIS
 
-      issued = (@states[entry_id] || {}).dig("record", "issued")
+      issued = (@states[entry_id] || {}).dig("record", "issued") || arriving&.fetch("issued", nil)
       # SPEC 7.4/11 (ReplicatedSpace): a claim cannot predate the entry it
       # answers, and a rival holder's claim older than the drift and settle
       # bounds arrives too late to contest the current one.
@@ -857,6 +860,12 @@ module AgentSpaces
       record = dto["record"]
       entry_id = record["entryId"]
       return unless entry_id && dots_bound_to_issuer?(dto, record)
+      # D50: takes heard before this record are judged now, by its writer, before a completion authenticates
+      # against its holder's claim
+      if !@warrants.nil? && @warrants.claims_pending_for?(entry_id) && !@states.key?(entry_id) &&
+         record_verifies?(dto, record)
+        @warrants.apply_pending_claims(record)
+      end
       unless verify_state(dto, record)
         # A completion that does not authenticate under the held claim may be
         # a displaced holder's (SPEC 7.4, pairing the evidence; peer_settle.rb).
@@ -915,6 +924,13 @@ module AgentSpaces
       end
       wake_fold_waiters
       fold_recordless(pending) unless pending.nil?
+    end
+
+    # Whether a state's record verifies under its issuer key (and certificate), whatever the state's own signature.
+    def record_verifies?(dto, record)
+      Wire.verify_record(record, dto["issuerPublicKey"], dto["agentCertificate"])
+    rescue ArgumentError, TypeError
+      false
     end
 
     # A renew, cancel, or complete without its record (srad/agentspaces-pdt.md

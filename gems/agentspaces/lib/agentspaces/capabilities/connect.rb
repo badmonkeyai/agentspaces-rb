@@ -146,10 +146,13 @@ module AgentSpaces
     # One query awaiting a connector (DataQueryEntries.DataQuery): the
     # canonical hash of (asset, parameters), the asset name from the card,
     # the parameters, and the asking agent for the audit trail.
+    # accepts (SPEC v0.1.39, typed results) names the result forms the asker
+    # reads; empty asks for text rows under the 0.7.0 hash.
     DataQuery = Entry.define(Connect::DATA_QUERY_TYPE, query_hash: String, asset: String, parameters: Hash,
-                                                       requester: String) do
+                                                       requester: String, accepts: [String]) do
       def initialize(**values)
-        super(**values, parameters: Connect.canonical_strings(values[:parameters]))
+        super(**values, parameters: Connect.canonical_strings(values[:parameters]),
+                        accepts: Array(values[:accepts]).map(&:to_s).freeze)
       end
     end
 
@@ -157,10 +160,16 @@ module AgentSpaces
     # (DataQueryEntries.DataResult): rows as column-to-value maps, an error
     # message when the query failed (nil on success), and the connector that
     # executed against the source.
+    # SPEC v0.1.39 adds the typed form: schema (iri, version, digest; schema_ref
+    # here, since every entry's schema method names its record type), items
+    # (key, rev, at, deleted, value), page (after, more, total), as_of and
+    # error_code. This client reads text rows; the typed fields round-trip.
     DataResult = Entry.define(Connect::DATA_RESULT_TYPE, query_hash: String, asset: String, rows: [Hash],
-                                                         error: String, served_by: String) do
+                                                         error: String, served_by: String, schema_ref: { type: Object, wire: "schema" }, items: [Object],
+                                                         page: Object, as_of: Object, error_code: String) do
       def initialize(**values)
-        super(**values, rows: Array(values[:rows]).map { |row| Connect.canonical_strings(row) }.freeze)
+        super(**values, rows: Array(values[:rows]).map { |row| Connect.canonical_strings(row) }.freeze,
+                        items: Array(values[:items]).freeze, error_code: values[:error_code].to_s)
       end
     end
 
@@ -168,9 +177,9 @@ module AgentSpaces
     # leased for the asset's freshness window so the lease is the retention
     # policy; subscribe with Template.new(AssetChange, where: { asset: name }).
     AssetChange = Entry.define(Connect::ASSET_CHANGE_TYPE, asset: String, key: String, row: Hash,
-                                                           served_by: String) do
+                                                           served_by: String, schema_ref: { type: Object, wire: "schema" }, item: Object, op: String) do
       def initialize(**values)
-        super(**values, row: Connect.canonical_strings(values[:row]))
+        super(**values, row: Connect.canonical_strings(values[:row]), op: values[:op].to_s)
       end
     end
 
@@ -196,7 +205,7 @@ module AgentSpaces
     AssetInvocationResult = Entry.define(Connect::ASSET_INVOCATION_RESULT_TYPE, v: Object, invocation_id: String,
                                                                                 asset: String, operation: String,
                                                                                 ok: Object, result: Hash,
-                                                                                error: String) do
+                                                                                error: String, schema_ref: { type: Object, wire: "schema" }, item: Object) do
       def initialize(**values)
         super(**values, v: values[:v].nil? ? Connect::ASSET_INVOKE_VERSION : values[:v], ok: values[:ok] == true,
                         result: Connect.canonical_strings(values[:result]))

@@ -48,6 +48,10 @@ module AgentSpaces
   #    credential the peer presents to join (or a configured credential hint), never inside `aspace:roles`,
   #    which stays the vector-pinned array of grants; the expiry and the book's trusted keys (D25) apply at
   #    each judgement.
+  #
+  # D50: a take whose entry this replica does not hold is not judged yet; it waits, acknowledged like other late
+  # evidence (at most 8,192 entries, four takes each), and is judged by the entry's real writer once the record
+  # arrives, before a completion authenticates against it.
   module Warrants
     SPACE = "warrants"
     ROLES_HINT = "aspace:roles"
@@ -859,6 +863,30 @@ module AgentSpaces
       nil
     end
 
+    RANK = { FOUNDER => 3, OFFICER => 2, STEWARD => 1, NONE => 0 }.freeze
+
+    # Whether a signer of this standing may grant the role (D46): the founder and an officer every role, a steward every
+    # role but officer, a signer without standing none.
+    def may_grant?(signer, role)
+      return true if [FOUNDER, OFFICER].include?(signer)
+
+      signer == STEWARD && role != OFFICER
+    end
+
+    # Outrank to replace (D46, SPEC §7.5a; Java's WarrantRules.replaceRefusal): why a newer grant for a subject does not
+    # replace the counted one, or nil when it does. It replaces only when its signer stands at least as high as the
+    # counted grant's signer and may grant every role either grant names; otherwise it is dropped as outranked.
+    def replace_refusal(older_signer, older_roles, newer_signer, newer_roles)
+      if RANK.fetch(newer_signer) < RANK.fetch(older_signer)
+        return "outranked: a grant a #{older_signer} signed is replaced only by a signer that stands as high"
+      end
+
+      (older_roles.to_a + newer_roles.to_a).each do |role|
+        return "outranked: a #{newer_signer} may not grant #{role}, which the grants name" unless may_grant?(newer_signer, role)
+      end
+      nil
+    end
+
     def sensitive?(permission, book)
       return true if permission.operation? || !permission.stamp.nil?
       return false unless permission.verb == WRITE
@@ -1341,6 +1369,11 @@ module AgentSpaces
           v = view_at(now_ms)
           s = (v.standing[value.issuer] || [NONE]).first
           r = Warrants.grant_refusal(value, s)
+          counted = v.newest[value.subject]
+          if r.nil? && !counted.nil? && (value.newest_key <=> counted.newest_key).positive?
+            # D46: a newer grant that does not outrank the counted one never counts; it verifies, so no strike
+            r = Warrants.replace_refusal((v.standing[counted.issuer] || [NONE]).first, counted.roles, s, value.roles)
+          end
           r.nil? ? RecordVerdict.new(true, nil, false, "grant v#{value.version} for #{value.subject} from a #{s}") : RecordVerdict.new(false, Warrants.reason_of(r), false, r)
         else
           RecordVerdict.new(false, "forged", true, "an entry of a reserved warrants kind that does not decode")
@@ -1516,10 +1549,12 @@ module AgentSpaces
         counted
       end
 
+      # Per subject, the grant that counts: each signer's newest allowed grant, folded oldest first, each replacing the
+      # counted one only when it outranks it (D46, Warrants.replace_refusal).
       def newest_grants(standing)
         out = {}
         @grants.each do |subject, by_signer|
-          best = nil
+          candidates = []
           by_signer.each do |signer, list|
             s = standing[signer]
             next if s.nil?
@@ -1527,11 +1562,17 @@ module AgentSpaces
             list.reverse_each do |g|
               next unless Warrants.grant_refusal(g, s[0]).nil?
 
-              best = g if best.nil? || (g.newest_key <=> best.newest_key).positive?
+              candidates << g
               break
             end
           end
-          out[subject] = best unless best.nil?
+          counted = nil
+          candidates.sort { |a, b| a.newest_key <=> b.newest_key }.each do |g|
+            if counted.nil? || Warrants.replace_refusal(standing[counted.issuer][0], counted.roles, standing[g.issuer][0], g.roles).nil?
+              counted = g
+            end
+          end
+          out[subject] = counted unless counted.nil?
         end
         out
       end
@@ -1854,6 +1895,8 @@ module AgentSpaces
 
     # The most refused states and claims a replica keeps to judge again.
     REFUSED_KEPT = 8192
+    # The most takes kept for one entry this replica does not hold yet (D50).
+    PENDING_CLAIMS_PER_ENTRY = 4
 
     # One Peer's binding to its warranted group (Java's GroupWarrants,
     # AZ-G-07): it advertises wire.authz=1, carries this peer's grants under
@@ -1864,7 +1907,8 @@ module AgentSpaces
     # refuse before it is sent, and judges refused entries again whenever the
     # warrants move. Built by Peer#enable_warrants.
     class Binding
-      attr_reader :peer, :sourced, :credential_hints, :admission, :published_hint, :refused_judged_again
+      attr_reader :peer, :sourced, :credential_hints, :admission, :published_hint, :refused_judged_again,
+                  :claims_held_pending, :claims_judged_late
 
       def initialize(peer, grants: [], credential_hints: [])
         @peer = peer
@@ -1881,6 +1925,9 @@ module AgentSpaces
         @acked = Hash.new { |h, k| h[k] = Set.new }
         @names = {}
         @refused_judged_again = 0
+        @pending_claims = {}
+        @claims_held_pending = 0
+        @claims_judged_late = 0
         peer.wire_hints[AUTHZ_HINT] = AUTHZ_HINT_VALUE
         carried = Warrants.fit_hint(@sourced.select { |g| g.group == peer.group })
         return if carried.empty?
@@ -1981,7 +2028,11 @@ module AgentSpaces
         admitted
       end
 
-      def admits_claim(entry_id, signed)
+      # A claim needs its holder admitted to TAKE on the entry, judged by the entry's real writer (D50): the record
+      # held here, or arriving, the verified record of the state being merged now. A claim on an entry this replica
+      # does not hold is not judged yet: it waits for the record (apply_pending_claims) and answers false, so the
+      # peer acknowledges it like other late evidence.
+      def admits_claim(entry_id, signed, arriving = nil)
         index = self.index
         claim = signed["claim"] || {}
         if index.nil?
@@ -1989,12 +2040,41 @@ module AgentSpaces
           return false
         end
         held = @peer.states[entry_id]
-        record = held && held["record"] || {}
-        space = name_of(record.empty? ? claim["spaceId"] : record["spaceId"])
+        record = held && held["record"] || arriving
+        if record.nil?
+          hold_pending_claim(entry_id, signed)
+          return false
+        end
+        space = name_of(record["spaceId"])
         admitted, = @admission.admits_entry(claim["holder"].to_s, :take, space, record["type"], record["issuer"],
                                             record["tags"] || {}, @peer.now_ms) { held && record_value(held) }
         keep([:c, entry_id, TextDigest.claim_hash(claim)], [:claim, entry_id, signed]) unless admitted
         admitted
+      end
+
+      # Whether takes wait for this entry's record (D50).
+      def claims_pending_for?(entry_id) = @lock.synchronize { @pending_claims.key?(entry_id) }
+
+      # How many entries have takes waiting for their record now (D50).
+      def claims_pending = @lock.synchronize { @pending_claims.size }
+
+      # The takes that waited for an entry's record, judged now that its verified record is here (D50): each one's
+      # acknowledgement is dropped and the take folded again, admitted or refused by the entry's real writer.
+      def apply_pending_claims(record)
+        entry_id = record["entryId"]
+        waiting = @lock.synchronize { @pending_claims.delete(entry_id) }
+        return if waiting.nil?
+
+        waiting.each do |signed|
+          next unless (signed["claim"] || {})["spaceId"] == record["spaceId"] # a take of another space's entry
+
+          line = "c:#{entry_id}=#{TextDigest.claim_hash(signed["claim"] || {})}"
+          sid = (signed["claim"] || {})["spaceId"]
+          @lock.synchronize { @acked[sid]&.delete(line) } unless sid.nil?
+          @peer.forget_acknowledgements(sid, [line]) unless sid.nil?
+          @claims_judged_late += 1
+          @peer.fold_claim(entry_id, signed, arriving: record)
+        end
       end
 
       def note_acknowledged(space_id, line)
@@ -2219,6 +2299,18 @@ module AgentSpaces
       def unknown(agent, operation, space)
         refuse(agent, operation, space, "the founder of this warranted group is not known yet, so no role book can " \
                                         "count (a warranted group needs a signed founding)")
+      end
+
+      def hold_pending_claim(entry_id, signed)
+        @lock.synchronize do
+          waiting = (@pending_claims[entry_id] ||= [])
+          next if waiting.any? { |c| c["claim"] == signed["claim"] }
+
+          waiting.shift while waiting.size >= PENDING_CLAIMS_PER_ENTRY
+          waiting << signed
+          @claims_held_pending += 1
+          @pending_claims.shift while @pending_claims.size > REFUSED_KEPT
+        end
       end
 
       def keep(key, item)

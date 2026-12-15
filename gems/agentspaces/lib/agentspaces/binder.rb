@@ -341,17 +341,23 @@ module AgentSpaces
     # worker carries its input's onto the answer.
     REPLY_TAG = "aspace.reply"
 
-    # A taken entry's aspace.reply, read from the space's state of the entry.
+    # The input tags a worker carries onto its answer (SPEC §10.6): the reply tag, and the step tags a resumed
+    # caller finds an earlier attempt's answer by (srad/springai-callback-updates.md SCU-S-10).
+    CARRIED_TAGS = [REPLY_TAG, "aspace.correlation", "aspace.input"].freeze
+
+    # A taken entry's carried tags, read from the space's state of the entry; nil when it has none.
     def reply_of(space, taken)
       dto = space.peer.states[taken.entry_id] || {}
-      ((dto["record"] || {})["tags"] || {})[REPLY_TAG]
+      tags = (dto["record"] || {})["tags"] || {}
+      carried = tags.slice(*CARRIED_TAGS).compact
+      carried.empty? ? nil : carried
     end
 
-    # A result's tags with the input's reply tag, unless the handler set one.
+    # A result's tags with the input's carried tags, unless the handler set them.
     def with_reply(tags, reply)
       return tags if reply.nil?
 
-      { REPLY_TAG => reply }.merge((tags || {}).transform_keys(&:to_s))
+      reply.merge((tags || {}).transform_keys(&:to_s))
     end
 
     def move(bound, motion)

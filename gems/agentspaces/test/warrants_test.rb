@@ -62,7 +62,7 @@ class WarrantsTest < Minitest::Test
 
   def test_every_record_vector_reads_as_its_case_says
     founders = W::RoleBook.read(hex("warrants_role_book_cbor"))
-    verdicts = GOLDEN.fetch("warrants_cases").reject { |c| c["record"] == "kind" }.map do |c|
+    verdicts = GOLDEN.fetch("warrants_cases").reject { |c| %w[kind replace].include?(c["record"]) }.map do |c|
       data = hex(c["vector"])
       got = begin
         if c["record"] == "book"
@@ -111,6 +111,38 @@ class WarrantsTest < Minitest::Test
       expected.nil? ? assert_nil(W.short_kind(c["schemaName"])) : assert_equal(expected, W.short_kind(c["schemaName"]))
     end
     assert_equal %w[covered not-covered], kinds.map { |c| c["verdict"] }.uniq.sort
+  end
+
+  # D46 (2026-12-10, outrank to replace): each replace case replaces or is outranked as it says.
+  def test_every_replace_case_replaces_or_is_outranked_as_it_says
+    cases = GOLDEN.fetch("warrants_cases").select { |c| c["record"] == "replace" }
+    assert_equal 10, cases.size
+    cases.each do |c|
+      r = W.replace_refusal(c["olderSigner"], c["olderRoles"], c["newerSigner"], c["newerRoles"])
+      assert_equal c["verdict"], r.nil? ? "replaces" : "outranked", c["why"]
+    end
+    assert_equal %w[outranked replaces], cases.map { |c| c["verdict"] }.uniq.sort
+  end
+
+  # D46: a steward's newer grant for the officer's subject, or for a subject the founder granted, never counts.
+  def test_a_steward_cannot_demote_an_officer_d46
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book(officers: [W.peer_subject(OFFICER_ID.peer_id)]), T0)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(OFFICER_ID.peer_id), ["officer"], T0), T0)
+    index.offer_grant(W.new_grant(OFFICER_ID, GROUP, W.peer_subject(STEWARD_ID.peer_id), ["steward"], T0), T0)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(MEMBER_ID.peer_id), ["worker"], T0), T0)
+    demote = W.new_grant(STEWARD_ID, GROUP, W.peer_subject(OFFICER_ID.peer_id), ["member"], T0 + 2, version: 1 << 40)
+    over = W.new_grant(STEWARD_ID, GROUP, W.peer_subject(MEMBER_ID.peer_id), [], T0 + 2, version: 2)
+    [demote, over].each do |g|
+      v = index.judge_record(g, agent(STEWARD_ID), T0 + 2)
+      refute v.counts
+      assert_equal "outranked", v.reason
+      refute v.strikes
+      index.offer_grant(g, T0 + 2)
+    end
+    assert_includes index.officers(T0 + 2), W.peer_subject(OFFICER_ID.peer_id)
+    assert_equal W::OFFICER, index.standing(OFFICER_ID.peer_id, T0 + 2)
+    assert_equal ["worker"], index.grant(W.peer_subject(MEMBER_ID.peer_id), T0 + 2).roles.to_a
   end
 
   def test_the_roles_hint_carries_the_worker_grant
@@ -387,6 +419,54 @@ class WarrantsTest < Minitest::Test
     late.fold_state(book_state)
     assert late.states.key?(job), "judged again once the book counts (D27)"
     assert_operator late.warrants.refused_judged_again, :>=, 1
+  end
+
+  # D50: a replica hears the takes of an entry before the entry (after a partition, an anti-entropy batch carries
+  # its claims before its states). Neither take is judged while the entry is not held: both wait, acknowledged.
+  # Once the owner's completion brings the record, each is judged by the entry's real writer: the owner's take of
+  # its own entry lands (and the completion authenticates against it), and a stranger's take is still refused and
+  # counted. Before D50 the owner's take was judged as a take of another's entry and refused in the guarded space.
+  def test_a_take_heard_before_its_entry_waits_and_is_judged_by_its_writer_once_the_entry_arrives
+    network, clock, (f, m) = fleet(FOUNDER, MEMBER_ID)
+    f.warrants.write_book(spaces: { "jobs" => "guarded" })
+    job = m.write_entry("jobs", "Job#v1", { "n" => 1 })
+    space_id = m.states[job]["record"]["spaceId"]
+    book_state = f.states.values.find { |d| d["record"]["type"] == W::BOOK_TYPE }
+    late = FleetPeer.new(network, self.class.id("late-d50"), clock)
+    late.enable_warrants
+    late.warrants.learn("jobs")
+    late.fold_state(book_state)
+    refute_nil late.warrants.book
+
+    take = lambda do |identity, at|
+      holder = agent(identity)
+      AgentSpaces::Wire.signed_claim(
+        AgentSpaces::Wire.take_claim(job, space_id, 1, "#{at}:0:#{holder}", holder, 0.0, T0 + 60_000), identity
+      )
+    end
+    strangers = take.call(OTHER_ID, T0) # the earlier stamp: it would win the race were it admitted
+    owners = take.call(MEMBER_ID, T0 + 1)
+    late.fold_claim(job, strangers)
+    late.fold_claim(job, owners)
+    assert_nil late.claim_of(job), "neither take is judged before the entry"
+    assert_equal 1, late.warrants.claims_pending
+    assert_equal 2, late.warrants.claims_held_pending
+    assert_empty late.warrants.index.refusals.counts.select { |k, _| k.start_with?("jobs|take|") }
+    owner_line = "c:#{job}=#{AgentSpaces::TextDigest.claim_hash(owners["claim"])}"
+    stranger_line = "c:#{job}=#{AgentSpaces::TextDigest.claim_hash(strangers["claim"])}"
+    assert_includes late.send(:acknowledged_lines, space_id, T0), owner_line, "acknowledged like other late evidence"
+
+    completed = AgentSpaces::Wire.sign_state(m.states[job].merge("completed" => true), MEMBER_ID, nil, T0 + 2)
+    late.fold_state(completed) # the owner's completion brings the record
+    assert late.states.dig(job, "completed"), "the completion authenticates against the owner's take"
+    assert_equal agent(MEMBER_ID), late.claim_of(job)["holder"], "the owner's take of its own entry lands"
+    assert_equal 0, late.warrants.claims_pending
+    assert_equal 2, late.warrants.claims_judged_late
+    refused = late.warrants.index.refusals.counts.select { |k, _| k.start_with?("jobs|take|") }
+    assert_equal 1, refused.values.sum, "the stranger's take is still refused, and counted: #{refused}"
+    lines = late.send(:acknowledged_lines, space_id, T0)
+    refute_includes lines, owner_line
+    assert_includes lines, stranger_line
   end
 
   def test_a_hinted_grant_and_a_proven_delegation_count_at_every_replica

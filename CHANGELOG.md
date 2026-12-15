@@ -5,6 +5,36 @@ which follows the AgentSpaces core.
 
 ## Unreleased: 0.8.0
 
+- **PDT is event-driven: it runs on the peer's loop, and no application calls `tick`** (srad/agentspaces-pdt.md §10.3c,
+  the Ruby subsection; Java's `Pdt.joinLoop`). Before, nothing in the library drove `PDT::Pdt`: a writer whose
+  application never called `Pdt#tick` never renewed its heads, never cancelled the ones it superseded, and never retried a
+  failed fetch. `Pdt.new` now joins the peer's `NodeLoop` as one duty (`pdt:<space>`). The duty runs only due work and
+  returns the next deadline, computed from what the refs and the tree exchange track (`Ref#next_due`, `Trees#next_due`,
+  `TreeFetch#next_due`: the cancel grace, the renewal at half a lease, a retry's backoff, a request's timeout, the
+  serving advertisement); a head folding into or leaving the ref space wakes it, and so does a read releasing a ref a
+  tick step passed over. It leaves the loop when the peer closes, or on `Pdt#close`. The loop's backstop sweep runs it
+  too, and a sweep that finds an unread change counts in the new `NodeLoop#backstop_found` (`NodeLoop.found_overdue`,
+  as Java's `backstopFound`). `Pdt#tick` stays only as the run-everything-now for tests. `NodeLoop#advance` now runs a
+  duty woken between runs at once, and `NodeLoop#remove` takes a duty off the loop. `NodeStore#complete?` remembers a
+  root found complete until a node is removed, since the duty asks it of every live head on each run. Tests:
+  `pdt_due_test.rb`, six, each red before the change.
+- **Fix: a parent version goes before its child** (SPEC annex H, the cancel order; the Java fix of 2026-12-14).
+  `PDT::Ref#tend_own` cancelled an own superseded head once its grace passed, so a child could go before a parent
+  another writer still held live; the parent was then a head again on every member, and its writer never cancelled it.
+  A writer now cancels a superseded head only once no version it supersedes is live (a live entry whose root it lists
+  in `base`, with a smaller `seq`), oldest first within a tick (`supersedes_live?`). Test: `pdt7_test.rb`,
+  `test_a_successor_cancelled_before_its_superseded_parent_leaves_no_parent_as_a_head`, red before the fix.
+- **Fix: a ref merge could find no common base under load and take the later head whole**, as the Python fix of
+  2026-12-12 (example 33, core gate 3). `PDT::Ref` recorded a version only when a look found its entry live, so a version
+  written and cancelled between two looks was known only by its vg node, which its writer had released. Every head entry
+  the reader folds now joins the known versions, live or not, as Java's `Refs.onEvent` records each head. The ref's tick
+  also passes over a ref a read holds instead of waiting for the lock, so a slow read no longer stalls `Pdt#tick` and the
+  tree fetches' ticks (`pdt_chain_under_load_test.rb`).
+- **Fix: a ref read the empty value while its newer versions loaded**, as the Python fix of 2026-12-11 (example 33).
+  `PDT::Ref`: with every live head still loading, a read now answers the last heads it found loaded, else the latest
+  held version, until a newer one loads. Every folded head's inline delta goes to the store, a cancelled head's
+  included; the tick starts the fetch of a live head whose root is missing and cancels one no live head names
+  (`TreeFetch#cancel`); a failed fetch starts its backoff before a read starts another (`pdt_slow_load_test.rb`).
 - **Warrants: roles and permissions in a warranted group (SPEC 7.5a draft, srad/authorization.md phase 2, AZ-G-07,
   AZ-J-08).** `AgentSpaces::Warrants` reads and writes `RoleBook#v1` and `RoleGrant#v1` strictly, parses the permission
   grammar, applies the signer rules by standing and encodes the `aspace:roles` hint; every `warrants_*` vector reads as

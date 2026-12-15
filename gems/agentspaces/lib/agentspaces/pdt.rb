@@ -59,7 +59,16 @@ module AgentSpaces
   #   facts = pdt.map_ref("facts").deref      # a PMap: facts["k"], facts.count, facts.each
   #   pdt.map_ref("facts").history(5)         # the versions seen, newest first
   #   pdt.map_ref("facts").swap { |m| m.merge("k" => 1) }  # a new head over the heads read
-  #   pdt.tick                                # on the host's tick: retries, renewals, cancels
+  #   pdt.close                               # optional: it also stops with the peer
+  #
+  # Nothing more to call: PDT is event-driven, as Java's Pdt.joinLoop is
+  # (srad/agentspaces-pdt.md §10.3c). Pdt.new joins the peer's node loop as
+  # one duty, which runs only the work that is due (a superseded head's
+  # cancel after its grace, a head's renewal at half its lease, a failed
+  # fetch's retry, a fetch's timeout) and sleeps until the next deadline; a
+  # change of the ref space wakes it, the loop's backstop and watchdog cover
+  # it, and it stops with the peer. Pdt#tick runs all of it at once, for
+  # tests; an application never calls it.
   module PDT
   end
 end

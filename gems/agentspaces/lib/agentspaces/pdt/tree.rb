@@ -229,6 +229,9 @@ module AgentSpaces
       MISSING_BENCH = 1.0
       MISSING_BENCH_MAX = 16.0
       SIT_OUT = 60.0
+      # Past a request's timeout by this much before its deadline is due: tick_locked times a request
+      # out strictly after the timeout, so a run exactly at the deadline would find nothing to do.
+      DUE_SLACK = 0.001
 
       attr_reader :root, :bare, :haves, :failure, :nodes_received, :bytes_received, :sources, :struck, :round_trips
 
@@ -303,6 +306,24 @@ module AgentSpaces
       # Times out stale requests and retries them on another source.
       def tick
         with_lock { tick_locked(monotonic) }
+      end
+
+      # The next instant this fetch's tick has work, on the system's monotonic clock (the base every
+      # instant here is on), or nil when done (event-driven PDT, srad/agentspaces-pdt.md §10.3c): the
+      # timeout of each request outstanding; with none outstanding, the end of the stall that fails the
+      # fetch (now, when the stall has not been noted yet); and the end of each source's sit-out and
+      # each missing-node bench, when the fetch may ask that source again. Frames that arrive move the
+      # fetch on by themselves, and its end wakes PDT (Trees#on_change).
+      def next_due(now = monotonic)
+        @lock.synchronize do
+          next nil if @done
+
+          due = @outstanding.values.map { |r| r.sent_at + request_timeout(r.source) + DUE_SLACK }
+          due << (@stalled_since.nil? ? now : @stalled_since + @timeout + DUE_SLACK) if @outstanding.empty?
+          @sitting_out.each_value { |until_at| due << until_at if until_at > now }
+          @benched.each_value { |by_cid| by_cid.each_value { |until_at, _| due << until_at if until_at > now } }
+          due.min
+        end
       end
 
       def progress
@@ -381,6 +402,12 @@ module AgentSpaces
           drop(sender)
           schedule
         end
+      end
+
+      # Ends the fetch as failed when the head that asked for it is gone, as Java's Refs cancels the
+      # session on its tick (example 33, 2026-12-11).
+      def cancel
+        @lock.synchronize { finish("cancelled") unless @done }
       end
 
       private
@@ -601,6 +628,7 @@ module AgentSpaces
         @fetches = []
         @lock = Mutex.new
         @stats = Hash.new(0)
+        @change_listeners = []
         previous = peer.pipe_handlers[Tree::TYPE]
         peer.pipe_handlers[Tree::TYPE] = lambda do |sender, payload|
           handled = on_frame(sender, payload)
@@ -624,6 +652,24 @@ module AgentSpaces
           @fetches.delete(fetch)
           @by_req.delete_if { |_, f| f.equal?(fetch) }
         end
+        changed
+      end
+
+      # Calls listener (no arguments) when a fetch starts or ends, so the PDT duty on the peer's loop
+      # recomputes its next deadline and settles an ended fetch at once (Pdt#wake). Returns self.
+      def on_change(&listener)
+        @lock.synchronize { @change_listeners << listener }
+        self
+      end
+
+      # The next instant this exchange has work, on the time base of now (the loop's monotonic
+      # seconds), or nil: the earliest deadline of a fetch in flight (TreeFetch#next_due) and the
+      # renewal of a serving face's advertisement (ADVERTISE_EVERY after the last).
+      def next_due(now)
+        mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        due = active_fetches.filter_map { |f| f.next_due(mono) }
+        due << @advertised_at + Tree::ADVERTISE_EVERY unless @advertised_at.nil?
+        due.empty? ? nil : now + (due.min - mono)
       end
 
       def active_fetches = @lock.synchronize { @fetches.dup }
@@ -679,7 +725,7 @@ module AgentSpaces
           f = TreeFetch.new(self, root, haves, prefer, timeout || @load_timeout)
           @fetches << f
           f
-        end.start
+        end.start.tap { changed }
       end
 
       # A bare batch: the nodes named, following no links; a load past its deadline joins the batch
@@ -693,7 +739,7 @@ module AgentSpaces
           f = TreeFetch.new(self, nil, [], prefer, timeout || @load_timeout, bare: cids.to_a)
           @fetches << f
           f
-        end.start
+        end.start.tap { changed }
       end
 
       # Times out stale requests, asks benched sources again, and fails the fetches
@@ -742,6 +788,15 @@ module AgentSpaces
 
       # A loader over the store that fetches what it lacks from the preferred members.
       def loader(prefer = []) = StoreThenFetchLoader.new(@store, ->(cid) { load(cid, prefer: prefer) })
+
+      def changed
+        listeners = @lock.synchronize { @change_listeners.dup }
+        listeners.each do |listener|
+          listener.call
+        rescue StandardError => e
+          @peer.logger&.warn("pdt: a tree exchange listener raised #{e.class}: #{e.message}")
+        end
+      end
 
       def open(sender, req, msg)
         return msg["nodes"] unless msg["nodes"].nil?

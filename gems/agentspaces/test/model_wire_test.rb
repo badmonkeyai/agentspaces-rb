@@ -56,7 +56,7 @@ class ModelWireTest < Minitest::Test
       assert_equal "ai.badmonkey.agentspaces.springai.model.wire.#{name}#v1", klass.schema
       assert_same klass, Registry.lookup(klass.schema)
     end
-    assert_equal %w[requestId model messages options tools stream requester], ModelRequest.fields.map(&:wire)
+    assert_equal %w[requestId model messages options tools stream requester run], ModelRequest.fields.map(&:wire)
     assert_equal %w[kind text summary toolCall toolResult media payload attributes origin originKind],
                  WirePart.fields.map(&:wire)
   end

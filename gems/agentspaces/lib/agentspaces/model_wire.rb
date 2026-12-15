@@ -127,9 +127,9 @@ module AgentSpaces
 
     ModelRequest = Entry.define(schema("ModelRequest"), request_id: String, model: String, messages: [WireMessage],
                                                         options: WireOptions, tools: [WireToolDefinition],
-                                                        stream: :boolean, requester: String) do
+                                                        stream: :boolean, requester: String, run: String) do
       def initialize(**values)
-        super(**ModelWire.normalize(values, { model: "", messages: [], tools: [], stream: false }))
+        super(**ModelWire.normalize(values, { model: "", messages: [], tools: [], stream: false, run: "" }))
       end
     end
 

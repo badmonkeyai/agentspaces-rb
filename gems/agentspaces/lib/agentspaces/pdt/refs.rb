@@ -272,9 +272,21 @@ module AgentSpaces
     # superseded heads CANCEL_GRACE_MS after they fall below the lowest common
     # base of the held heads, as Java's Refs does, so no head is renewed for
     # the life of the process.
+    #
+    # Scheduling (event-driven PDT, srad/agentspaces-pdt.md §10.3c; Java's
+    # Refs.nextDueMillis): nobody calls the tick on a period. The Pdt's duty
+    # on the peer's loop asks next_due, the earliest instant this ref has
+    # work (a superseded own head's grace end, an own head's renewal at half
+    # its lease, a failed fetch's retry after its backoff, a fetch that ended
+    # and waits to be settled), and runs the tick only then or when the ref
+    # space changed. A read or a swap holds the ref; a tick step that finds
+    # it held passes it over, and the read's release wakes PDT (hold), so the
+    # work runs right after it instead of at a poll.
     class Ref
-      # One head entry this writer wrote, for renewal and cancellation.
-      Own = Struct.new(:entry_id, :root, :base, :renewed_at, :superseded_at, :displaced)
+      # One head entry this writer wrote, for renewal and cancellation. waits_until: while its grace has
+      # ended but a version it supersedes is still live (supersedes_live?), the earliest lease end of
+      # those versions (wall ms), the latest instant the wait can end with no event.
+      Own = Struct.new(:entry_id, :root, :base, :renewed_at, :superseded_at, :displaced, :waits_until)
 
       attr_reader :name, :kind, :pdt, :conflicts
 
@@ -303,7 +315,16 @@ module AgentSpaces
         @retries = {}
         @conflicts = []
         @listeners = []
+        # The last heads a read found loaded, which a read answers while every live version is
+        # still loading (example 33, 2026-12-11); the head entries whose inline delta was offered to
+        # the store, and the fold count and pending fetch the tick's follow last saw.
+        @loaded_heads = []
+        @followed = Set.new
+        @follow_folds = nil
+        @follow_waiting = false
         @lock = Mutex.new
+        # Set while a tick step (or next_due) found the ref held by a read or a swap: its release wakes PDT.
+        @deferred = false
         @stats = Hash.new(0)
       end
 
@@ -321,12 +342,12 @@ module AgentSpaces
 
       # The heads in merge order (PD-R-02); a head whose root cannot load within the timeout is ignored.
       def heads(wait: true)
-        @lock.synchronize { current_heads(wait) }
+        hold { current_heads(wait) }
       end
 
       # The ref's value: the single head's, or the merge of 3.6.1; never writes.
       def deref
-        @lock.synchronize do
+        hold do
           hs = current_heads(true)
           return empty_value if hs.empty?
 
@@ -346,7 +367,7 @@ module AgentSpaces
       def history(n = 10)
         return [] if n <= 0
 
-        @lock.synchronize do
+        hold do
           hs = current_heads(false)
           exclude = hs.map(&:root).to_set
           out = []
@@ -368,7 +389,7 @@ module AgentSpaces
 
       # The BlobIdentity a blob head of a root claims (pdt.blake3 and pdt.bao), or nil.
       def claim(root)
-        @lock.synchronize do
+        hold do
           live_entries
           @claims[root]
         end
@@ -386,11 +407,33 @@ module AgentSpaces
 
       # Every version this reader has seen a head for, newest first by seq, held or not.
       def versions
-        @lock.synchronize { live_entries }
+        hold { live_entries }
         @known.values.sort_by { |h| [-h.seq, h.order] }
       end
 
       private
+
+      # Holds the ref for a read or a swap. A tick step that found it held meanwhile passed it over
+      # (try_hold) and left @deferred set: the release wakes PDT, so the step runs at once, event-driven,
+      # with no poll for the lock.
+      def hold(&)
+        @lock.synchronize(&)
+      ensure
+        if @deferred
+          @deferred = false
+          @pdt.wake
+        end
+      end
+
+      # Takes the ref for a tick step without waiting; false when a read or a swap holds it. @deferred is
+      # set before the attempt, so a release that races the attempt still wakes PDT.
+      def try_hold
+        @deferred = true
+        return false unless @lock.try_lock
+
+        @deferred = false
+        true
+      end
 
       def loader(prefer = []) = @pdt.loader(prefer)
 
@@ -413,8 +456,10 @@ module AgentSpaces
         end
       end
 
-      # The live PRef entries of this name in the ref space, their inline deltas applied (PD-X-07).
+      # The live PRef entries of this name in the ref space, their inline deltas applied (PD-X-07);
+      # the inline deltas of the heads that folded since the last look are offered first, live or not.
       def live_entries
+        offer_inline
         peer = @pdt.peer
         now = peer.now_ms
         live = []
@@ -444,38 +489,7 @@ module AgentSpaces
             next
           end
 
-          issued = Refs.hlc(record["issued"])
-          issuer = record["issuer"].to_s
-          # A rewrite carries the original head's stamp and issuer (PD-R-08).
-          # As Java's Refs.toHead reads them, a pdt.issued the strict parser
-          # accepts replaces the entry's own stamp, and with it a pdt.issuer
-          # replaces the issuer when present. A pdt.issued the parser refuses,
-          # or a pdt.issuer that does not parse as an agent id, leaves the
-          # entry's own stamp and issuer together; the attrs are advisory, so
-          # nothing is refused or counted (HLC round four, 2026-11-08 (D2)).
-          # A pdt.issuer present as null falls back the same way, so it never
-          # pairs pdt.issued with the entry's issuer (HLC round five,
-          # 2026-11-08 (E10)).
-          # HLC round six, 2026-11-08 (R2): a pdt.issued past this reader's
-          # wall + MAX_DRIFT + the skew margin falls back the same way, so a
-          # rewrite cannot win every conflict by stamping ahead.
-          attrs = value["attrs"] || {}
-          stamped = Wire.hlc_parse(attrs[Refs::ISSUED_ATTR])
-          stamped = nil if stamped && Wire.hlc_far_future(stamped[0], now)
-          named = attrs.key?(Refs::ISSUER_ATTR)
-          original = attrs[Refs::ISSUER_ATTR]
-          if stamped && (!named || Wire.agent_id?(original))
-            issued = stamped
-            issuer = original if named
-          end
-          head = Refs::Head.new(root: value["root"], base: (value["base"] || []).dup.freeze, seq: value["seq"],
-                                size: value["size"], kind: value["kind"], mode: value["mode"], issuer: issuer,
-                                issued: issued, entry_id: entry_id, expires_at_millis: expires_at)
-          remember(head)
-          vg = Ancestry.cid(value)
-          keep(@ancestry, head.root, vg) if vg
-          claim = BlobIdentity.read(attrs) if @kind == Refs::KIND_BLOB
-          keep(@claims, head.root, claim) if claim
+          head = version_of(entry_id, record, value, expires_at, now)
           apply_inline(head.root, value["nodes"]) if value["nodes"] && !held?(head.root) && !@ignored.include?(entry_id)
           live << head
         end
@@ -484,6 +498,85 @@ module AgentSpaces
         @ignored.keep_if { |id| ids.include?(id) }
         @late.keep_if { |entry_id, _| ids.include?(entry_id) }
         live
+      end
+
+      # Offers the store the inline delta of every head entry of the name that folded since the
+      # last look, live or not, as Java's Refs.onEvent takes each head's delta when it arrives: a
+      # cancelled or lapsed head's record still carries its nodes, which the walk from its root
+      # verifies, so a later version that shares them loads without a fetch. Before 2026-12-11 only
+      # the live heads' deltas were taken, so a reader that read rarely lost every version cancelled
+      # in between and fetched the whole difference by request (example 33). Each entry is offered
+      # once, while the peer holds it.
+      #
+      # Each such entry's version joins the known versions too, live or not, as Java's Refs.onEvent
+      # records every head that arrives (toHead): a base walk then reads the bases of a version
+      # cancelled between two looks from its record. Before 2026-12-12 only the entries live at a
+      # look were recorded, so the versions written and cancelled meanwhile were known only by their
+      # vg nodes, which their writers had released; the merge found no common base and took the
+      # later head whole (example 33, core gate 3, in the Python reader).
+      def offer_inline
+        peer = @pdt.peer
+        now = peer.now_ms
+        seen = Set.new
+        peer.states.to_a.each do |entry_id, dto|
+          record = dto["record"] || {}
+          next unless record["type"] == Refs::TYPE && record["spaceId"] == @pdt.space_id
+          next unless (record["tags"] || {})[Refs::NAME_TAG] == @name
+
+          seen << entry_id
+          next if @followed.include?(entry_id)
+
+          raw = peer.payload_of(dto)
+          next if raw.nil? # a payload not here yet: offered once it arrives
+
+          @followed << entry_id
+          value = Refs.decode(raw)
+          next unless value && Refs.violation(value).nil? && value["name"] == @name && value["kind"] == @kind
+
+          version_of(entry_id, record, value, AgentSpaces::Peer.lease_of(dto).fetch("expiresAtMillis", 0).to_i, now)
+          next unless value["nodes"] && !held?(value["root"])
+
+          apply_inline(value["root"], value["nodes"])
+        end
+        @followed.keep_if { |id| seen.include?(id) }
+      end
+
+      # The head an entry's PRef gives, recorded among the known versions with its vg node and blob
+      # claim, as Java's Refs.toHead records it.
+      def version_of(entry_id, record, value, expires_at, now)
+        issued = Refs.hlc(record["issued"])
+        issuer = record["issuer"].to_s
+        # A rewrite carries the original head's stamp and issuer (PD-R-08).
+        # As Java's Refs.toHead reads them, a pdt.issued the strict parser
+        # accepts replaces the entry's own stamp, and with it a pdt.issuer
+        # replaces the issuer when present. A pdt.issued the parser refuses,
+        # or a pdt.issuer that does not parse as an agent id, leaves the
+        # entry's own stamp and issuer together; the attrs are advisory, so
+        # nothing is refused or counted (HLC round four, 2026-11-08 (D2)).
+        # A pdt.issuer present as null falls back the same way, so it never
+        # pairs pdt.issued with the entry's issuer (HLC round five,
+        # 2026-11-08 (E10)).
+        # HLC round six, 2026-11-08 (R2): a pdt.issued past this reader's
+        # wall + MAX_DRIFT + the skew margin falls back the same way, so a
+        # rewrite cannot win every conflict by stamping ahead.
+        attrs = value["attrs"] || {}
+        stamped = Wire.hlc_parse(attrs[Refs::ISSUED_ATTR])
+        stamped = nil if stamped && Wire.hlc_far_future(stamped[0], now)
+        named = attrs.key?(Refs::ISSUER_ATTR)
+        original = attrs[Refs::ISSUER_ATTR]
+        if stamped && (!named || Wire.agent_id?(original))
+          issued = stamped
+          issuer = original if named
+        end
+        head = Refs::Head.new(root: value["root"], base: (value["base"] || []).dup.freeze, seq: value["seq"],
+                              size: value["size"], kind: value["kind"], mode: value["mode"], issuer: issuer,
+                              issued: issued, entry_id: entry_id, expires_at_millis: expires_at)
+        remember(head)
+        vg = Ancestry.cid(value)
+        keep(@ancestry, head.root, vg) if vg
+        claim = BlobIdentity.read(attrs) if @kind == Refs::KIND_BLOB
+        keep(@claims, head.root, claim) if claim
+        head
       end
 
       def ignore(entry_id)
@@ -550,6 +643,11 @@ module AgentSpaces
       # a loaded version that a loaded head supersedes through it is no head either (Java's
       # Refs.heads): a late middle version would otherwise bring removed keys back, for a
       # read and, through swap's merge, for every reader.
+      #
+      # While every live version is still loading, the heads are the last ones a read found loaded:
+      # a reader whose fetch of the newer version runs slow (a cold fetch under load, once the writer
+      # cancelled the version it held) answers that version, never the empty value, until a newer
+      # one loads (example 33, 2026-12-11).
       def current_heads(wait)
         live = live_entries
         ready = loadable(live, wait)
@@ -558,10 +656,33 @@ module AgentSpaces
           folded = Refs.superseded_by(ready, live)
           ready = ready.reject { |h| folded.include?([h.root, h.entry_id]) } unless folded.empty?
         end
-        Refs.heads_among(ready)
+        heads = Refs.heads_among(ready)
+        return @loaded_heads = heads unless heads.empty?
+
+        considered.empty? ? heads : last_loaded
+      end
+
+      # The last heads a read found loaded when this reader still holds them all, else the held
+      # version with the largest seq it knows, as Java's Refs.deref answers a linear ref whose head
+      # is taken (latestHeldVersion); none when it holds no version.
+      def last_loaded
+        loaded = @loaded_heads || []
+        return loaded.dup if !loaded.empty? && loaded.all? { |h| held?(h.root) }
+
+        best = nil
+        @known.each_value do |version|
+          next if best && ([version.seq, version.order] <=> [best.seq, best.order]) <= 0
+
+          best = version if held?(version.root)
+        end
+        best ? [best] : []
       end
 
       def loadable(heads, wait)
+        # a fetch that failed since the last look starts its backoff before any fetch starts, as
+        # Java's loadable marks the root unloadable first: before 2026-12-11 a read replaced the
+        # failed fetch at once, so its failure was never counted and a read retried with no backoff
+        settle_fetches
         fetches = []
         heads.each do |h|
           next if @ignored.include?(h.entry_id) || held?(h.root)
@@ -623,7 +744,10 @@ module AgentSpaces
       # A live head whose fetch failed is fetched again once its backoff ends,
       # with no read needed; Pdt#tick calls it (swarm retries).
       def retry_due
-        @lock.synchronize do
+        # a read holds the ref, and settles and starts its own fetches: its release wakes PDT
+        return unless try_hold
+
+        begin
           settle_fetches
           live = live_entries
           roots = live.map(&:root).to_set
@@ -635,14 +759,105 @@ module AgentSpaces
 
             fetch(h)
           end
+        ensure
+          @lock.unlock
         end
       end
 
-      # The engine's periodic work, which Pdt#tick runs: fetches due again, then
-      # this writer's own heads renewed or cancelled (PDT 2 phase 7, P2-X-06).
+      # The full follow between reads (PD-X-07), as Java's Refs.onEvent and its tick's recheck: a
+      # live head whose root is still missing after the inline deltas starts its fetch with no read
+      # needed, and a fetch whose head is gone and that no live head names as a base is cancelled,
+      # as Java's fullTick cancels the session. Runs when a state folded since the last look, or
+      # while a live head still waits for a fetch to start.
+      def follow
+        return if @pdt.trees.nil?
+
+        folds = @pdt.peer.respond_to?(:fold_count) ? @pdt.peer.fold_count : nil
+        return if folds && folds == @follow_folds && !@follow_waiting
+        # a read holds the ref, and may wait its load timeout: its release wakes PDT
+        return unless try_hold
+
+        begin
+          @follow_folds = folds
+          live = live_entries
+          loadable(live, false)
+          live_roots = live.to_set(&:root)
+          in_use = live.flat_map(&:base).to_set
+          @fetching.delete_if do |root, f|
+            next false if f.done? || live_roots.include?(root) || in_use.include?(root)
+
+            f.cancel
+            true
+          end
+          @follow_waiting = live.any? do |h|
+            !@ignored.include?(h.entry_id) && !held?(h.root) && !@fetching.key?(h.root) && !@retries.key?(h.root)
+          end
+        ensure
+          @lock.unlock
+        end
+      end
+
+      # The engine's work, which the Pdt's loop duty runs when next_due falls due or the ref space
+      # changed (and Pdt#tick runs at once, for tests): fetches due again, the full follow, then this
+      # writer's own heads renewed or cancelled (PDT 2 phase 7, P2-X-06). A read holds the ref
+      # while it waits, up to a load timeout for each fetch it starts, so each step passes the ref
+      # over while a read holds it and the read's release wakes PDT to do the work, as Java's tick
+      # never waits on a read: before 2026-12-12 the retry and the own-head steps waited for the
+      # lock, and a slow read stalled the whole Pdt#tick, the tree fetches' ticks included (example
+      # 33, core gate 3).
       def tick
         retry_due
-        @lock.synchronize { tend_own }
+        follow
+        return unless try_hold
+
+        begin
+          tend_own
+        ensure
+          @lock.unlock
+        end
+      end
+
+      # The next instant this ref's tick has work, on the base of now (the peer's loop: monotonic
+      # seconds), or nil when only a change can give it work (event-driven PDT, srad/agentspaces-pdt.md
+      # §10.3c; Java's Refs.nextDueMillis): computed from what the ref tracks, never a fixed interval.
+      # - An own head not superseded: its renewal, half its lease after the last (HEAD_LEASE_MS / 2).
+      # - An own head superseded: the end of its grace (CANCEL_GRACE_MS), when the tick cancels it.
+      #   When the tick finds a version it supersedes still live (supersedes_live?), it waits for that
+      #   version to go: its cancel is a change, which wakes PDT, and its lease end (waits_until) is
+      #   the latest the wait can last with no event.
+      # - A failed fetch: its retry once the backoff ends, unless a fetch of that root runs again.
+      # - A fetch that ended: now, so it is settled (its root held, or its backoff started).
+      # The fetches in flight keep their own deadlines (Trees#next_due); the vg-node misses wait for
+      # the next read, which is the only thing that walks the chain. Wall instants (the own heads')
+      # and monotonic ones (the retries') are each converted to now's base at the moment they are
+      # read, as Java states each deadline on its own clock (EL-C-04). nil, too, while a read holds
+      # the ref: its release wakes PDT (hold).
+      def next_due(now)
+        return nil unless try_hold
+
+        begin
+          wall = @pdt.peer.now_ms
+          mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          due = []
+          @own.each_value do |own|
+            if own.superseded_at.nil?
+              due << now + ((own.renewed_at + (@pdt.head_lease_ms / 2) - wall) / 1000.0)
+            elsif (grace_end = own.superseded_at + @pdt.cancel_grace_ms) > wall
+              due << now + ((grace_end - wall) / 1000.0)
+            elsif own.waits_until
+              due << now + ((own.waits_until + 1 - wall) / 1000.0)
+            else
+              due << now # the grace has ended and no tick has judged it since
+            end
+          end
+          @retries.each do |root, (_, at)|
+            due << now + (at - mono) unless @fetching.key?(root) || held?(root)
+          end
+          due << now if @fetching.each_value.any?(&:done?)
+          due.min
+        ensure
+          @lock.unlock
+        end
       end
 
       # Applies the block to the current value and writes the result as a new head
@@ -655,7 +870,7 @@ module AgentSpaces
                                "the Clojure DataScript face"
         end
 
-        heads, current = @lock.synchronize do
+        heads, current = hold do
           read = current_heads(true)
           linear = read.find { |h| h.mode != Refs::MODE_MULTI }
           if linear
@@ -666,7 +881,9 @@ module AgentSpaces
           [read, read.empty? ? empty_value : plain(materialize(read))]
         end
         value = yield(current)
-        @lock.synchronize { publish(heads, value) }
+        # The local change wakes PDT as Java's Refs.onLocalChange does: the new head folds into the ref space here
+        # (RefSpaceWatch), and @own holds it before the ref is released, so the run that follows sees its deadlines.
+        hold { publish(heads, value) }
         value
       end
 
@@ -772,14 +989,25 @@ module AgentSpaces
         live_ids = live.to_set(&:entry_id)
         live_roots = live.to_set(&:root)
         below = cancellable(live)
-        @own.values.each do |own|
+        # oldest first, so an own chain goes in one tick: a version cancelled here is no longer live for the next
+        seqs = live.to_h { |h| [h.entry_id, h.seq] }
+        gone = Set.new
+        @own.values.sort_by { |own| seqs.fetch(own.entry_id, Float::INFINITY) }.each do |own|
           next @own.delete(own.entry_id) unless live_ids.include?(own.entry_id)
 
           superseded = below.include?(own.root) || (own.displaced && own.base.none? { |b| live_roots.include?(b) })
           own.superseded_at = superseded ? own.superseded_at || now : nil
+          own.waits_until = nil
           if own.superseded_at
             next if now - own.superseded_at < @pdt.cancel_grace_ms
+            # and once no version it supersedes is live, whoever owns it (Java's Refs.supersedesLive): cancelled
+            # first, it would leave that version superseded through no live entry, a head again (PD-R-06)
+            if (blocking = supersedes_live(own, live, gone)).any?
+              own.waits_until = blocking.map(&:expires_at_millis).min
+              next
+            end
 
+            gone << own.entry_id
             peer.cancel_entry(@pdt.space, own.entry_id)
             @own.delete(own.entry_id)
           elsif now - own.renewed_at >= @pdt.head_lease_ms / 2
@@ -793,6 +1021,19 @@ module AgentSpaces
             end
           end
         end
+      end
+
+      # Whether a version this own entry supersedes is still live: a live entry whose
+      # root it names as a base, with a lower seq (a later entry for the same root, a
+      # revert, supersedes nothing of it), not cancelled earlier in this pass. The own
+      # entry stays until it is gone, so a parent and its child owned by different
+      # writers go parent first (Java's Refs.supersedesLive, PD-R-06).
+      def supersedes_live?(own, live, gone) = supersedes_live(own, live, gone).any?
+
+      # The live entries supersedes_live? waits for.
+      def supersedes_live(own, live, gone)
+        seq = live.find { |h| h.entry_id == own.entry_id }&.seq || Float::INFINITY
+        live.select { |h| h.seq < seq && own.base.include?(h.root) && !gone.include?(h.entry_id) }
       end
 
       # The roots strictly below the lowest common base of the held heads, bounded
@@ -1117,13 +1358,67 @@ module AgentSpaces
 
     # The reader over a peer's ref space (PD-C-06): one node store, the tree
     # fetcher over the content swarm, and a handle per ref name.
+    #
+    # Scheduling: event-driven, as Java's Pdt.joinLoop and runDue
+    # (srad/agentspaces-pdt.md §10.3c, the Ruby subsection; srad/agentspaces-
+    # event-loop.md EL-T-08, EL-T-09). A Pdt joins its peer's node loop
+    # (NodeLoop) as one duty when it is made, and nothing else drives it:
+    # - the duty runs only due work: it asks next_due (the earliest of every
+    #   ref's Ref#next_due and the tree exchange's Trees#next_due: cancel
+    #   graces, renewals at half a lease, retries after a backoff, fetch
+    #   timeouts, the serving advertisement's renewal), runs the work when
+    #   that instant has come or the ref space changed, and returns the next
+    #   deadline to the loop, which sleeps until then; no fixed interval, no
+    #   polling, so an idle ref costs nothing between its deadlines;
+    # - a change wakes it (wake): a head folding into or leaving the ref
+    #   space (RefSpaceWatch, a peer observer; this face's own swaps fold
+    #   there too), and a read releasing a ref a tick step passed over; a tree
+    #   fetch starting or ending asks it to recompute its deadline
+    #   (reschedule);
+    # - it stops with the peer (a closed peer's duty leaves the loop at its
+    #   next run) or with close;
+    # - the loop's watchdog and backstop cover it, as Java's: every
+    #   NodeLoop::BACKSTOP the loop sweeps every duty, this one runs the work
+    #   when a change is unread (a wake went missing), and reports it through
+    #   NodeLoop.found_overdue, so the sweep counts in the loop's
+    #   backstop_found.
+    # tick is no application API: it runs all the work now, due or not, the
+    # direct run Java keeps for its backstop and its tests.
     class Pdt
       # A head's write lease (PD-R-08) and the wait before a writer cancels its superseded head (PD-R-03), as Java's.
       HEAD_LEASE_MS = 10 * 60 * 1000
       CANCEL_GRACE_MS = 2000
 
+      # The peer observer that wakes PDT when a state of its ref space folds or is withdrawn (Java:
+      # refSpace.onChangeSignal(registration::wake)). It watches nothing for the peer's sweep.
+      class RefSpaceWatch
+        def initialize(pdt, space_id)
+          @pdt = pdt
+          @space_id = space_id
+        end
+
+        def watching? = false
+
+        def state_folded(dto) = changed(dto)
+
+        def state_withdrawn(dto) = changed(dto)
+
+        # A take changes no head (a PRef is never taken), and a collected head had lapsed already.
+        def claim_folded(_entry_id, _signed) = nil
+
+        def states_collected(_entry_ids) = nil
+
+        def inspect = "#<AgentSpaces::PDT::Pdt::RefSpaceWatch #{@space_id}>"
+
+        private
+
+        def changed(dto)
+          @pdt.wake if (dto["record"] || {})["spaceId"] == @space_id
+        end
+      end
+
       attr_reader :peer, :space, :space_id, :store, :trees, :load_timeout, :writer, :replica, :sealing, :head_lease_ms,
-                  :cancel_grace_ms
+                  :cancel_grace_ms, :duty_name
 
       # peer: a connected AgentSpaces::Peer; space: the ref space's name (the
       # Spring starter's default is "pdt", Micronaut's "refs"); keys: content
@@ -1147,21 +1442,83 @@ module AgentSpaces
         @head_lease_ms = head_lease_ms
         @cancel_grace_ms = cancel_grace_ms
         @refs = {}
+        @refs_lock = Mutex.new
+        @run_lock = Mutex.new
+        @signal_lock = Mutex.new
+        @changes = 0
+        @changes_run = 0
+        @due_ticks = 0
+        @closed = false
+        @duty_name = nil
+        @trees.on_change { reschedule } if @trees.respond_to?(:on_change)
+        join_loop
         peer.pull_space(@space) if peer.connected?
         peer.pull_ads if peer.connected?
       end
 
       def loader(prefer = []) = @trees.loader(prefer)
 
-      # Drives the fetches in flight and fetches again the live heads whose
-      # fetch failed, once their backoff ends (swarm retries, ROBUSTNESS.md 10.3
-      # E3), renews and cancels this writer's own heads, and renews the
-      # advertisement of a face that serves (PDT 2 phase 7, P2-X-06); a host
-      # calls it on its tick.
+      # Runs all of PDT's work now, due or not: drives the fetches in flight
+      # and fetches again the live heads whose fetch failed once their backoff
+      # ends (swarm retries, ROBUSTNESS.md 10.3 E3), renews and cancels this
+      # writer's own heads, and renews the advertisement of a face that serves
+      # (PDT 2 phase 7, P2-X-06).
+      #
+      # Not an application API: the duty on the peer's loop runs this work when
+      # it falls due (see the class comment), so no application calls it. It
+      # stays as the explicit run-now, as Java keeps Pdt.tick() for the loop's
+      # direct run and for tests; it waits for a run of the duty under way.
       def tick
-        @trees.tick
-        @refs.each_value(&:tick)
+        @run_lock.synchronize { run_all }
       end
+
+      # The next instant PDT has work, on the peer's loop base (monotonic
+      # seconds of the peer's time source), or nil when only a change can give
+      # it any: the earliest of the tree exchange's deadlines (Trees#next_due)
+      # and every ref's (Ref#next_due), as Java's runDue takes the minimum of
+      # Refs.nextDueMillis and its other deadlines.
+      def next_due(now = @peer.time.mono)
+        return nil if @closed
+
+        due = @trees.respond_to?(:next_due) ? @trees.next_due(now) : nil
+        refs.each do |ref|
+          at = ref.next_due(now)
+          due = at if !at.nil? && (due.nil? || at < due)
+        end
+        due
+      end
+
+      # Wakes the duty on the peer's loop: something changed that gives PDT
+      # work before its next deadline (a head of the ref space folded or left,
+      # a read released a ref a tick step passed over). Counted, so the next
+      # run does the work, and a backstop sweep finds a change whose wake went
+      # missing.
+      def wake
+        @signal_lock.synchronize { @changes += 1 }
+        name = @duty_name
+        @peer.node_loop.wake(name) unless name.nil? || @closed
+        nil
+      end
+
+      # Asks the duty to recompute its next deadline, with no unread change: a tree fetch started (its
+      # timeouts are new deadlines) or ended (Ref#next_due is then due at once, to settle it).
+      def reschedule
+        name = @duty_name
+        @peer.node_loop.wake(name) unless name.nil? || @closed
+        nil
+      end
+
+      # How many runs of the loop duty did PDT's work (Java's dueTicks); for tests and operators.
+      def due_ticks = @run_lock.synchronize { @due_ticks }
+
+      # Leaves the peer's loop: no work runs after this. A closed peer's duty leaves by itself.
+      def close
+        @closed = true
+        leave_loop
+        nil
+      end
+
+      def closed? = @closed
 
       # Asks the group's content stores to hold a tree this face holds complete
       # (PDT 2 phase 7, P2-C-02): writes one SignedPin naming the stores chosen
@@ -1181,7 +1538,7 @@ module AgentSpaces
       def ref(name, kind: Refs::KIND_MAP)
         raise ArgumentError, "unknown kind #{kind.inspect}; one of #{Refs::KINDS.join(', ')}" unless Refs::KINDS.include?(kind)
 
-        @refs[[name.to_s, kind]] ||= Ref.new(self, name.to_s, kind)
+        @refs_lock.synchronize { @refs[[name.to_s, kind]] ||= Ref.new(self, name.to_s, kind) }
       end
 
       def map_ref(name) = ref(name, kind: Refs::KIND_MAP)
@@ -1207,12 +1564,73 @@ module AgentSpaces
 
       def stats
         totals = Hash.new(0)
-        @refs.each_value { |r| r.stats.each { |k, v| totals[k] += v } }
-        { "refs" => @refs.size, "nodesHeld" => @store.size, "bytesHeld" => @store.bytes_used,
+        refs.each { |r| r.stats.each { |k, v| totals[k] += v } }
+        { "refs" => refs.size, "nodesHeld" => @store.size, "bytesHeld" => @store.bytes_used,
           "deltasInline" => totals[:deltas_inline], "deltasFetched" => totals[:deltas_fetched],
           "conflicts" => totals[:conflicts], "headsIgnored" => totals[:heads_ignored], "headsLate" => totals[:heads_late],
           "nodesDropped" => totals[:nodes_dropped], "basesFetched" => totals[:bases_fetched],
           "chainNodesMissed" => totals[:chain_nodes_missed] }.merge(@trees.stats.transform_keys(&:to_s))
+      end
+
+      private
+
+      def refs = @refs_lock.synchronize { @refs.values }
+
+      def run_all
+        @trees.tick
+        refs.each(&:tick)
+      end
+
+      # Joins the peer's node loop as one duty, as Java's Pdt.joinLoop registers one due-work
+      # participant (EL-T-08): the duty is registered first, then the observer that wakes it on a
+      # ref-space change, which also starts the peer's loop (Peer#add_observer). One duty per Pdt,
+      # named pdt:<space> (pdt:<space>#2 for a second face over the same space on the same peer).
+      def join_loop
+        return unless @peer.respond_to?(:node_loop) && @peer.node_loop
+        return if @peer.respond_to?(:closed?) && @peer.closed?
+
+        node_loop = @peer.node_loop
+        taken = node_loop.duty_names
+        name = "pdt:#{@space}"
+        name = "pdt:#{@space}##{(2..).find { |n| !taken.include?("pdt:#{@space}##{n}") }}" if taken.include?(name)
+        @duty_name = name
+        @watch = RefSpaceWatch.new(self, @space_id)
+        node_loop.duty(name) { |now| run_due(now) }
+        @peer.add_observer(@watch)
+      end
+
+      def leave_loop
+        name = @duty_name
+        @duty_name = nil
+        return if name.nil?
+
+        @peer.node_loop.remove(name)
+        @peer.remove_observer(@watch)
+      end
+
+      # The duty (Java's Pdt.runDue): runs the work only when its deadline has come or a change is
+      # unread, and returns the next deadline (nil: only a change gives it work). Any other run (the
+      # loop's backstop sweep, an early wake) does nothing. A change that no wake brought (the sweep
+      # found it) is reported as overdue work, so the loop counts the find (backstop_found).
+      def run_due(now)
+        if @closed || (@peer.respond_to?(:closed?) && @peer.closed?)
+          leave_loop
+          return nil
+        end
+
+        @run_lock.synchronize do
+          changes = @signal_lock.synchronize { @changes }
+          due = next_due(now)
+          changed = changes != @changes_run
+          if changed || (!due.nil? && due <= now)
+            AgentSpaces::NodeLoop.found_overdue(changed ? now : due)
+            @changes_run = changes
+            run_all
+            @due_ticks += 1
+            due = next_due(@peer.time.mono)
+          end
+          due
+        end
       end
     end
   end

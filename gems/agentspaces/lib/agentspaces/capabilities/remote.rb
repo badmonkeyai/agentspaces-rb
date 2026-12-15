@@ -51,6 +51,23 @@ module AgentSpaces
       REPLY_TAG = "aspace.reply"
       CALLER_PEER_TAG = "aspace.caller-peer"
 
+      # A worker's answer to a call whose result its rule gate refused where
+      # it would be written (SPEC §10.6, refused calls): the take is finished,
+      # so the call is not retried. +kind+ is the gate's decision kind.
+      Refused = Entry.define("ai.badmonkey.agentspaces.agent.remote.Refused#v1", v: Integer, unit: String,
+                             key: String, kind: String, reason: String)
+
+      # The call was answered with Refused: the worker's rule gate refused its
+      # result.
+      class RemoteRefused < StandardError
+        attr_reader :refused
+
+        def initialize(refused)
+          @refused = refused
+          super("refused (#{refused.kind}): #{refused.reason}")
+        end
+      end
+
       # Every invocable action the cached cards declare: a declared take
       # action with one consumed and one produced schema and a space, or, for
       # a card without declared actions, each (consumes, produces, binding) pair.
@@ -116,7 +133,8 @@ module AgentSpaces
       # (of the produced schema, decoded as result_type when given) not present
       # before the write that carries this call's reply tag, or carries none
       # and matches on shared fields; nil at the timeout (seconds). A Hash
-      # value is written under the consumed schema.
+      # value is written under the consumed schema. Raises RemoteRefused when
+      # the worker answers Refused.
       def invoke(peer, action, value, result_type: nil, timeout_seconds: 30.0, result_space: nil, lease: "10m",
                  agent: nil, agent_name: "ruby")
         task_space = Space.new(peer, action.space, agent: agent, agent_name: agent_name)
@@ -130,7 +148,12 @@ module AgentSpaces
         tags[CALLER_PEER_TAG] = caller if caller
         task_space.write(value, lease: lease, tags: tags, schema: value.is_a?(Hash) ? action.consumes : nil)
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_seconds
+        refusals = Template.new(Refused)
         while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          # a refusal under this call's reply tag ends the call at once (SPEC §10.6, refused calls)
+          results.entries(refusals, limit: 100).each do |e|
+            raise RemoteRefused, e.value if (e.tags || {})[REPLY_TAG] == reply
+          end
           results.entries(template, limit: 1_000).each do |e|
             next if baseline.include?(e.entry_id)
 

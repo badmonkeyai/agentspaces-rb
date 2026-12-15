@@ -521,6 +521,34 @@ class Pdt7Test < Minitest::Test
     assert_equal 1, heads_of(a, "facts").size
   end
 
+  # The order of cancels across owners (PD-R-03, PD-R-06; Java's CancelOrderTest): a writes P, b writes C over P
+  # and D over C, and a sees P superseded a second after b sees C superseded, so b's grace on C ends first. C waits
+  # while P, a version it supersedes, is live; cancelled first, it left P superseded through no live entry, a head
+  # again on every member, which a then never cancelled.
+  def test_a_successor_cancelled_before_its_superseded_parent_leaves_no_parent_as_a_head
+    clock, (a, b) = fleet(2)
+    pa = Pdt.new(a, space: "pdt")
+    pb = Pdt.new(b, space: "pdt")
+    pa.map_ref("facts").swap { |m| m.merge("base" => "p") }
+    assert_equal({ "base" => "p" }, pb.map_ref("facts").deref.to_h)
+    pb.map_ref("facts").swap { |m| m.merge("kc" => "c") }
+    pb.map_ref("facts").swap { |m| m.merge("kd" => "d") }
+    (_, d), = heads_of(b, "facts").last(1)
+    pb.tick # b: C superseded at its swap
+    clock.advance(1_000)
+    pa.tick # a: P superseded a second later
+    6.times do # past both graces
+      clock.advance(1_000)
+      pb.tick
+      pa.tick
+    end
+    [[a, pa], [b, pb]].each do |peer, pdt|
+      assert_equal [d["root"]], pdt.map_ref("facts").heads.map(&:root), "D alone, no superseded version a head again"
+      assert_equal [d["root"]], heads_of(peer, "facts").map { |_, h| h["root"] }, "P and C are cancelled"
+      assert_equal({ "base" => "p", "kc" => "c", "kd" => "d" }, pdt.map_ref("facts").deref.to_h)
+    end
+  end
+
   def test_a_cancelled_head_is_no_head_and_a_renewed_one_lives_past_its_first_lease
     peer = peer_at(T0)
     pdt = Pdt.new(peer, space: "pdt")

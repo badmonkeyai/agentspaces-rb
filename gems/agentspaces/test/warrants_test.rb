@@ -62,7 +62,7 @@ class WarrantsTest < Minitest::Test
 
   def test_every_record_vector_reads_as_its_case_says
     founders = W::RoleBook.read(hex("warrants_role_book_cbor"))
-    verdicts = GOLDEN.fetch("warrants_cases").reject { |c| %w[kind replace].include?(c["record"]) }.map do |c|
+    verdicts = GOLDEN.fetch("warrants_cases").reject { |c| %w[kind replace act].include?(c["record"]) }.map do |c|
       data = hex(c["vector"])
       got = begin
         if c["record"] == "book"
@@ -111,6 +111,19 @@ class WarrantsTest < Minitest::Test
       expected.nil? ? assert_nil(W.short_kind(c["schemaName"])) : assert_equal(expected, W.short_kind(c["schemaName"]))
     end
     assert_equal %w[covered not-covered], kinds.map { |c| c["verdict"] }.uniq.sort
+  end
+
+  # D65 (2026-12-15, an act's own time): each act case counts or not as it says, countsFor(grant, now, act).
+  def test_every_act_case_counts_for_its_act_as_it_says
+    cases = GOLDEN.fetch("warrants_cases").select { |c| c["record"] == "act" }
+    assert_equal 5, cases.size
+    cases.each do |c|
+      grant = W::RoleGrant.read(hex(c["vector"]))
+      now = W.instant_nanos(c["now"]) / 1_000_000
+      act = c["act"].nil? ? nil : W.instant_nanos(c["act"]) / 1_000_000
+      assert_equal c["verdict"], W.counts_for?(grant, now, act) ? "counts" : "not-counted", "#{c['vector']}: #{c['why']}"
+    end
+    assert_equal %w[counts not-counted], cases.map { |c| c["verdict"] }.uniq.sort
   end
 
   # D46 (2026-12-10, outrank to replace): each replace case replaces or is outranked as it says.
@@ -182,8 +195,8 @@ class WarrantsTest < Minitest::Test
 
   def agent(identity) = identity.agent("ruby")
 
-  def judge(index, who, verb, space, own: false, kind: nil, tags: {}, now: T0)
-    index.judge(agent(who), verb, space, kind, own, tags, now)
+  def judge(index, who, verb, space, own: false, kind: nil, tags: {}, now: T0, act: 0)
+    index.judge(agent(who), verb, space, kind, own, tags, now, act)
   end
 
   def test_standing_roots_at_the_founder_and_a_revoked_signer_takes_its_grants_with_it
@@ -286,6 +299,45 @@ class WarrantsTest < Minitest::Test
     assert_equal "expired", judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + (2 * DAY)).reason
   end
 
+  # D65: a grant ended (the same roles, notAfter now) counts for an act stamped in its span, at any later judge's
+  # clock, and for none stamped after its end or with no stamp of its own; a revocation counts for no act.
+  def test_an_ended_grant_counts_for_acts_before_its_end_and_a_revocation_for_none
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_book(book, T0)
+    member = W.peer_subject(MEMBER_ID.peer_id)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, member, ["worker"], T0), T0)
+    ended_at = T0 + DAY
+    ended = W::RoleGrant.new(group: GROUP, subject: member, roles: ["worker"], book: 1, version: 2,
+                             issued_at: "#{ended_at}:0:#{FOUNDER.peer_id}",
+                             not_before: W.instant_text(ended_at - W::MAX_GRANT_LIFETIME_MILLIS),
+                             not_after: W.instant_text(ended_at), issuer: FOUNDER.peer_id,
+                             issuer_key: FOUNDER.public_raw).signed(FOUNDER)
+    index.offer_grant(ended, ended_at)
+    later = T0 + (3 * DAY)
+    assert_equal ended, index.grant(member, later)
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", now: later, act: T0 + (DAY / 2)).permitted,
+           "an act stamped while the role was held still counts after the grant ended"
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", now: later, act: ended_at - 1).permitted
+    assert_equal "expired", judge(index, MEMBER_ID, W::TAKE, "jobs", now: later, act: ended_at).reason,
+                 "until notAfter exactly"
+    refute judge(index, MEMBER_ID, W::TAKE, "jobs", now: later, act: later - 1).permitted
+    refute judge(index, MEMBER_ID, W::TAKE, "jobs", now: later).permitted, "an act judged as it happens"
+    assert judge(index, MEMBER_ID, W::TAKE, "jobs", now: T0 + (DAY / 2), act: T0 + DAY).permitted,
+           "a live grant counts whatever the act's stamp"
+    admission = W::Admission.new(index)
+    assert admission.admits_entry(agent(MEMBER_ID), :take, "jobs", "Job#v1", nil, {}, later,
+                                  act_ms: T0 + (DAY / 2)).first
+    refute admission.admits_entry(agent(MEMBER_ID), :take, "jobs", "Job#v1", nil, {}, later).first
+
+    revoked_at = T0 + (2 * DAY)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, member, [], revoked_at, version: 3), revoked_at)
+    assert index.grant(member, later).revokes?
+    [T0 + (DAY / 2), revoked_at + 1, later - 1, 0].each do |act|
+      refute judge(index, MEMBER_ID, W::TAKE, "jobs", now: later, act: act).permitted, "a revocation counts for no act (#{act})"
+    end
+    refute judge(index, MEMBER_ID, W::TAKE, "jobs", now: revoked_at + 1, act: T0 + (DAY / 2)).permitted
+  end
+
   def test_a_steward_signs_no_officer_grant_and_no_sensitive_book
     index = W::Index.new(GROUP, FOUNDER.peer_id)
     index.offer_book(book, T0)
@@ -342,16 +394,16 @@ class WarrantsTest < Minitest::Test
 
   # A fleet peer whose founder is configured.
   class FleetPeer < AgentSpaces::Testing::NetPeer
-    def initialize(network, identity, clock)
+    def initialize(network, identity, clock, founder: FOUNDER)
       super(network, GROUP, clock: clock, identity: identity)
-      @configured_founder = FOUNDER.peer_id
+      @configured_founder = founder.peer_id
     end
   end
 
-  def fleet(*identities, warranted: true)
+  def fleet(*identities, warranted: true, founder: FOUNDER)
     network = AgentSpaces::Testing::Network.new
     clock = AgentSpaces::Testing::TestClock.new(T0)
-    peers = identities.map { |i| FleetPeer.new(network, i, clock) }
+    peers = identities.map { |i| FleetPeer.new(network, i, clock, founder: founder) }
     peers.each(&:enable_warrants) if warranted
     peers.each(&:introduce)
     [network, clock, peers]
@@ -467,6 +519,68 @@ class WarrantsTest < Minitest::Test
     lines = late.send(:acknowledged_lines, space_id, T0)
     refute_includes lines, owner_line
     assert_includes lines, stranger_line
+  end
+
+  # D65, end to end: the founder ends a member's role (Binding#end_grant). A replica that hears the member's earlier
+  # write only after the end still merges it, judged at its record's issued stamp, and its take claim stamped before
+  # the end, at the claim's stamp; a write stamped after the end is refused. A revocation then refuses every act.
+  def test_an_ended_role_keeps_earlier_writes_and_takes_mergeable_at_a_late_replica
+    # its own founder and member: Wire's HLC is per node and process-wide, and this test runs the clock two days on
+    founder = self.class.id("d65-f")
+    member_id = self.class.id("d65-m")
+    network, clock, (f, m) = fleet(founder, member_id, founder: founder)
+    f.warrants.write_book(spaces: { "jobs" => "guarded", "ledger" => "closed" },
+                          roles: { "writer" => ["Writes the ledger", ["write ledger", "take ledger any"]] })
+    member = W.peer_subject(member_id.peer_id)
+    f.warrants.grant(member, ["writer"])
+    early = m.write_entry("ledger", "Note#v1", { "text" => "before the end" }, lease_millis: 10 * DAY)
+    owner = f.write_entry("ledger", "Note#v1", { "text" => "the founder's" }, lease_millis: 10 * DAY)
+    space_id = f.states[owner]["record"]["spaceId"]
+    holder = agent(member_id)
+    take = AgentSpaces::Wire.signed_claim(
+      AgentSpaces::Wire.take_claim(owner, space_id, 1, "#{T0 + 1}:0:#{holder}", holder, 0.0, T0 + 60_000), member_id
+    )
+    clock.advance(DAY)
+    assert_nil f.warrants.end_grant(W.peer_subject(OTHER_ID.peer_id)), "nothing to end"
+    ended = f.warrants.end_grant(member)
+    assert_equal ["writer"], ended.roles
+    assert_equal T0 + DAY, ended.not_after_ms
+    assert_equal 2, ended.version
+    assert_raises(W::SpaceAdmissionError) { m.write_entry("ledger", "Note#v1", { "text" => "after the end" }) }
+    saved = m.warrants
+    m.instance_variable_set(:@warrants, nil)
+    after = m.write_entry("ledger", "Note#v1", { "text" => "after the end, bypassed" }, lease_millis: 10 * DAY)
+    m.instance_variable_set(:@warrants, saved)
+    refute f.states.key?(after)
+
+    clock.advance(DAY)
+    warrants_states = f.states.values.select { |d| [W::BOOK_TYPE, W::GRANT_TYPE].include?(d["record"]["type"]) }
+    late = FleetPeer.new(network, self.class.id("late-d65"), clock, founder: founder)
+    late.enable_warrants
+    late.warrants.learn("ledger")
+    warrants_states.sort_by { |d| d["record"]["type"] == W::BOOK_TYPE ? 0 : 1 }.each { |d| late.fold_state(d) }
+    assert_equal ended, late.warrants.index.grant(member, clock.millis)
+    late.fold_state(m.states[early])
+    assert late.states.key?(early), "a write stamped while the member held the role merges after the role ended"
+    late.fold_state(f.states[owner])
+    late.fold_claim(owner, take)
+    assert_equal holder, late.claim_of(owner)&.fetch("holder"), "so does a take claimed before the end"
+    late.fold_state(m.states[after])
+    refute late.states.key?(after), "a write stamped after the end is refused"
+
+    # revoking for cause refuses what the member wrote while it held the role, at a replica that hears it now
+    f.warrants.revoke(member)
+    warrants_states = f.states.values.select { |d| [W::BOOK_TYPE, W::GRANT_TYPE].include?(d["record"]["type"]) }
+    revoked = FleetPeer.new(network, self.class.id("late-d65-revoked"), clock, founder: founder)
+    revoked.enable_warrants
+    revoked.warrants.learn("ledger")
+    warrants_states.sort_by { |d| d["record"]["type"] == W::BOOK_TYPE ? 0 : 1 }.each { |d| revoked.fold_state(d) }
+    assert revoked.warrants.index.grant(member, clock.millis).revokes?
+    revoked.fold_state(m.states[early])
+    refute revoked.states.key?(early), "a revocation counts for no act, whenever stamped"
+    revoked.fold_state(f.states[owner])
+    revoked.fold_claim(owner, take)
+    assert_nil revoked.claim_of(owner)
   end
 
   def test_a_hinted_grant_and_a_proven_delegation_count_at_every_replica

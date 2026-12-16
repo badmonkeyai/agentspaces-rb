@@ -5,6 +5,15 @@ which follows the AgentSpaces core.
 
 ## Unreleased: 0.8.0
 
+- **Warrants: an act is judged at its own time** (srad/authorization.md D65; SPEC §7.5a, draft; Java's
+  `WarrantRules.countsFor`). A grant counts for an act when it is live on the judge's clock, or when it names at least one
+  role and was live at the act's own time, before now; a revocation (no roles) counts for no act, whenever stamped. A
+  replica that hears a retired party's earlier entries late no longer refuses them. `RoleGrant#counts_for?` and
+  `Warrants.counts_for?` hold the rule; `Index#judge` and `Admission#admits_entry` take the act's time (`act_ms`), the
+  physical part of the merged record's `issued` stamp, a renewal's `leaseStamp`, or the claim's `stamp` for a completion
+  and a merged take. Local acts are judged as they happen. `Binding#end_grant(subject)` (Java's `GroupWarrants.end`)
+  ends a subject's roles without disowning its past acts: the same roles from 30 days ago until now, under a 30-day
+  lease. No wire change. Tests: `warrants_test.rb`, the five golden `act` cases and two behaviour tests.
 - **PDT is event-driven: it runs on the peer's loop, and no application calls `tick`** (srad/agentspaces-pdt.md §10.3c,
   the Ruby subsection; Java's `Pdt.joinLoop`). Before, nothing in the library drove `PDT::Pdt`: a writer whose
   application never called `Pdt#tick` never renewed its heads, never cancelled the ones it superseded, and never retried a

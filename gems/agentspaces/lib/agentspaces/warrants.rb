@@ -812,6 +812,16 @@ module AgentSpaces
         now >= @not_before_nanos - (MAX_DRIFT_MILLIS * 1_000_000) && now < @not_after_nanos
       end
 
+      # Whether this grant counts for an act (srad/authorization.md D65; SPEC 7.5a, draft; Java's
+      # WarrantRules.countsFor): when it is live on the judge's clock, or when it names at least one role and was
+      # live at the act's own time, an instant before now_ms. A grant that names no role, a revocation, counts for no
+      # act whenever stamped; an act with no stamp of its own (act_ms nil or 0) is judged as it happens.
+      def counts_for?(now_ms, act_ms = nil)
+        return true if live_at?(now_ms)
+
+        !act_ms.nil? && Integer(act_ms).positive? && Integer(act_ms) < Integer(now_ms) && !revokes? && live_at?(act_ms)
+      end
+
       def not_after_ms = -(-@not_after_nanos).div(1_000_000)
 
       def newest_key = [@version, Warrants.hlc_key(@issued_at), @issuer.b, @sig || "".b]
@@ -853,6 +863,9 @@ module AgentSpaces
     end
 
     # ---------------------------------------------------------------- the signer rules
+
+    # Whether a grant counts for an act (D65; Java's WarrantRules.countsFor): RoleGrant#counts_for?.
+    def counts_for?(grant, now_ms, act_ms = nil) = grant.counts_for?(now_ms, act_ms)
 
     def grant_refusal(grant, signer)
       return "standing: the signer has no standing" if signer == NONE
@@ -1265,13 +1278,17 @@ module AgentSpaces
 
       # ---------------------------------------------------------------- judging
 
-      def judge(agent, verb, space, kind, own, tags, now_ms)
+      # act_ms: the act's own time (D65), the physical part of its stamp: a merged entry's write, renewal or
+      # completion, or a merged take claim. A grant that names roles and was live at it counts for the act even after
+      # the grant ended, so what a party did while it held the role still merges here after it retired; a revocation
+      # counts for no act. 0 (the default) judges the act as it happens.
+      def judge(agent, verb, space, kind, own, tags, now_ms, act_ms = 0)
         tags ||= {}
         v = view_at(now_ms)
         whose = own ? OWN : ANY
         return Decision.new(true, nil, "officer: every right", true) if officer?(agent, now_ms, v)
 
-        granted = granted(agent, v, now_ms)
+        granted = granted(agent, v, now_ms, act_ms)
         member = !Warrants.observer_only?(granted)
         book = v.book
         posture = Warrants.posture_of(book, space)
@@ -1653,10 +1670,13 @@ module AgentSpaces
         proved.nil? ? [] : proved.select { |_s, p| now < p.not_after_ms && !p.proves_at?(now, book) }.keys
       end
 
-      def granted(agent, view, now_ms)
+      # The roles an agent holds for an act (D65): of each of its subjects' counted grants, one live on the judge's
+      # clock, or one that names roles and was live at the act's own time (act_ms, before now_ms; 0 for an act
+      # judged as it happens). A revocation counts for no act.
+      def granted(agent, view, now_ms, act_ms = 0)
         subjects_of(agent, now_ms, view).flat_map do |subject|
           g = view.newest[subject]
-          g&.live_at?(now_ms) ? g.roles : []
+          g&.counts_for?(now_ms, act_ms) ? g.roles : []
         end.uniq
       end
 
@@ -1743,12 +1763,14 @@ module AgentSpaces
           @index.judge(agent, verb, space, nil, false, {}, now_ms).permitted || any_kind?(agent, verb, space, now_ms)
       end
 
-      def admits_entry(agent, scope, space, kind, owner, tags, now_ms, &value_of)
+      # act_ms: the act's own time (D65), the physical part of its stamp (a merged record's issued, a renewal's
+      # lease stamp, a merged claim's stamp), or 0 for an act this replica judges as it happens.
+      def admits_entry(agent, scope, space, kind, owner, tags, now_ms, act_ms: 0, &value_of)
         verb = scope == :take ? TAKE : WRITE
         return admits_warrants(agent, scope, verb, kind, now_ms, &value_of) if space == SPACE
 
         own = scope == :write || (!owner.nil? && owner == agent)
-        decision = @index.judge(agent, verb, space, kind, own, tags || {}, now_ms)
+        decision = @index.judge(agent, verb, space, kind, own, tags || {}, now_ms, act_ms)
         unless decision.permitted
           @index.refusals.refused(agent, space.to_s, verb, decision.reason, decision.explain, now_ms)
           return [false, false, decision.explain]
@@ -2004,6 +2026,8 @@ module AgentSpaces
         actor = record["issuer"]
         scope = :write
         judged = record
+        # D65: the act's own time, a new entry's write stamp; a completion's and a renewal's below
+        act_ms = physical_ms(record["issued"])
         local = @peer.states[entry_id]
         unless local.nil?
           if dto["completed"] && !local["completed"]
@@ -2013,8 +2037,12 @@ module AgentSpaces
             actor = claim["holder"]
             scope = :take
             judged = local["record"] || record
+            act_ms = physical_ms(claim["stamp"])
           elsif dto["completed"] || stamp_le?(dto["leaseStamp"], local["leaseStamp"])
             return true
+          else
+            # a renewal: the issuer must still be admitted to write, at the renewal's stamp
+            act_ms = physical_ms(dto["leaseStamp"])
           end
         end
         if index.nil?
@@ -2023,7 +2051,9 @@ module AgentSpaces
         end
         value_dto = judged.equal?(record) ? dto : local
         admitted, = @admission.admits_entry(actor.to_s, scope, name_of(judged["spaceId"]), judged["type"], judged["issuer"],
-                                            judged["tags"] || {}, @peer.now_ms) { record_value(value_dto) }
+                                            judged["tags"] || {}, @peer.now_ms, act_ms: act_ms) do
+          record_value(value_dto)
+        end
         keep([:e, entry_id, TextDigest.state_hash(dto)], [:state, dto]) unless admitted
         admitted
       end
@@ -2046,8 +2076,11 @@ module AgentSpaces
           return false
         end
         space = name_of(record["spaceId"])
+        # D65: a merged take is judged at its claim's stamp
         admitted, = @admission.admits_entry(claim["holder"].to_s, :take, space, record["type"], record["issuer"],
-                                            record["tags"] || {}, @peer.now_ms) { held && record_value(held) }
+                                            record["tags"] || {}, @peer.now_ms, act_ms: physical_ms(claim["stamp"])) do
+          held && record_value(held)
+        end
         keep([:c, entry_id, TextDigest.claim_hash(claim)], [:claim, entry_id, signed]) unless admitted
         admitted
       end
@@ -2288,6 +2321,31 @@ module AgentSpaces
 
       def revoke(subject, agent_name: "ruby") = grant(subject, [], agent_name: agent_name)
 
+      # Ends a subject's roles without disowning its past acts (srad/authorization.md D65; Java's
+      # GroupWarrants.end): a newer grant naming the same roles, from MAX_GRANT_LIFETIME ago until now. It counts for
+      # no act from now on, and for every act stamped in its span, so what the party did while it held the roles
+      # still merges at a replica that hears it late. It is written for the grant's longest span, so it outlives the
+      # grant it ends and stays while such acts can arrive. A subject with no counted grant naming roles has nothing
+      # to end: nil. Revoke (#revoke) for cause.
+      def end_grant(subject, agent_name: "ruby")
+        raise ArgumentError, "the founder of this warranted group is not known yet" if index.nil?
+
+        now = @peer.now_ms
+        current = index.grant(subject, now)
+        return nil if current.nil? || current.revokes?
+
+        identity = @peer.identity
+        ended = RoleGrant.new(group: @peer.group, subject: subject, roles: current.roles,
+                              book: index.book_version(now), version: current.version + 1,
+                              issued_at: "#{now}:0:#{identity.peer_id}",
+                              not_before: Warrants.instant_text(now - MAX_GRANT_LIFETIME_MILLIS),
+                              not_after: Warrants.instant_text(now), issuer: identity.peer_id,
+                              issuer_key: identity.public_raw).signed(identity)
+        @peer.write_entry(SPACE, GRANT_TYPE, ended.to_map, agent_name: agent_name,
+                                                          lease_millis: MAX_GRANT_LIFETIME_MILLIS)
+        ended
+      end
+
       private
 
       def agent_of(agent) = agent || "#{@peer.identity.peer_id}/#{PEER_ASKS}"
@@ -2319,6 +2377,16 @@ module AgentSpaces
           @refused[key] = item
           @refused.shift while @refused.size > REFUSED_KEPT
         end
+      end
+
+      # The physical part of an HLC stamp, an act's own time (D65), or 0 when the stamp does not parse (the act is
+      # then judged as it happens; the strict parser refuses the stamp later anyway).
+      def physical_ms(stamp)
+        return 0 if stamp.nil?
+
+        Wire.hlc_parse(stamp)&.first.to_i
+      rescue ArgumentError, TypeError
+        0
       end
 
       def stamp_le?(a, b)

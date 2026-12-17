@@ -584,6 +584,7 @@ module AgentSpaces
         @seed_peer = nil
         @resource_hints.delete("relay.via")
       end
+      catch_up_view_moved # the caught-up rule's view is the seed on a live link (peer_catch_up.rb)
     end
 
     # ------------------------------------------------------------ the reader

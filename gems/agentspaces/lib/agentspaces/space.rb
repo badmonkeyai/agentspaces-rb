@@ -340,7 +340,9 @@ module AgentSpaces
     attr_reader :peer, :name, :agent, :agent_name
     attr_accessor :bid_function
 
-    def initialize(peer, name, agent: nil, agent_name: "ruby")
+    # caught_up: a CaughtUpSettings for this space's caught-up rule, applied
+    # when this Space opens it on the peer; the peer's caught_up otherwise.
+    def initialize(peer, name, agent: nil, agent_name: "ruby", caught_up: nil)
       # AZ-E-04 (SPEC 7.5a): a peer that may neither read nor write a closed space attaches no replica of it
       refused = peer.warrants&.refuses_attach(name.to_s)
       raise Warrants::SpaceAdmissionError, refused unless refused.nil?
@@ -355,6 +357,45 @@ module AgentSpaces
       @lock = Mutex.new
       @space_id = Derive.space_id_local("#{peer.group}/#{@name}")
       peer.add_observer(self)
+      # The caught-up state (SPEC 7.3): one per space name on the peer, shared by every Space over it.
+      @catch_up = peer.respond_to?(:replica_catch_up) ? peer.replica_catch_up(@name, caught_up) : nil
+    end
+
+    # ------------------------------------------------------ the caught-up state
+
+    # "CATCHING_UP" until this replica earned the rule's evidence, then
+    # "CAUGHT_UP" (sticky, save a re-arm after the view was empty for the
+    # re-arm wait). A space with no replication answers "CAUGHT_UP".
+    def replica_state = @catch_up.nil? ? CatchUpStates::CAUGHT_UP : @catch_up.state
+
+    # The state with its reason (LOCAL, PENDING, COVERED, ALONE, CEILING),
+    # since when on the wall clock, the covering holders and the holders in
+    # view, and how the last transition came about.
+    def replica_status = @catch_up.nil? ? LOCAL_REPLICA_STATUS : @catch_up.status
+
+    # Runs the block once, when this replica is caught up: at once on the
+    # caller's thread when it is already, else on the thread that made the
+    # transition, with no lock of the space held (it may call back into the
+    # space, and must not block). Returns a lambda that removes it if it has
+    # not run. A block that raises is logged and dropped.
+    def on_caught_up(&listener)
+      return @catch_up.on_caught_up(&listener) unless @catch_up.nil?
+
+      listener.call
+      -> {}
+    end
+
+    # Calls the block with the state on every transition, re-arms included,
+    # under the thread rule of on_caught_up. Returns a lambda that removes it.
+    def on_replica_state(&listener) = @catch_up.nil? ? -> {} : @catch_up.on_state(&listener)
+
+    # Waits until this replica is caught up or timeout passes (a duration:
+    # seconds or text such as "30s"; nil waits for good); returns whether it
+    # is caught up. A timeout answers false; it never raises.
+    def await_caught_up(timeout = "30s")
+      return true if @catch_up.nil?
+
+      @catch_up.await_caught_up(timeout.nil? ? nil : Durations.seconds(timeout))
     end
 
     # ----------------------------------------------------------------- verbs

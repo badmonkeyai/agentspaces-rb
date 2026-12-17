@@ -2085,6 +2085,23 @@ module AgentSpaces
         admitted
       end
 
+      # SPEC 7.4 rule two (Java's noteOutbidCompletion): a displaced holder's completion is evidence only while its
+      # holder is admitted to TAKE the entry, judged by the entry's writer at the displaced claim's own stamp (D65).
+      # Nothing is kept for a later judgement: the completion stays dropped either way, and a refused one is simply
+      # not noted. Without an index (the founder unknown) it is refused, as a closed group refuses every act.
+      def admits_displaced_completion(signed, record)
+        return false if self.index.nil? || record.nil?
+
+        claim = signed["claim"] || {}
+        held = @peer.states[record["entryId"]]
+        admitted, = @admission.admits_entry(claim["holder"].to_s, :take, name_of(record["spaceId"]), record["type"],
+                                            record["issuer"], record["tags"] || {}, @peer.now_ms,
+                                            act_ms: physical_ms(claim["stamp"])) do
+          held && record_value(held)
+        end
+        admitted
+      end
+
       # Whether takes wait for this entry's record (D50).
       def claims_pending_for?(entry_id) = @lock.synchronize { @pending_claims.key?(entry_id) }
 

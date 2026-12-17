@@ -57,6 +57,12 @@ module AgentSpaces
   #   rest going at the next round, and carries no remainder (a partner
   #   without wire.ae=2 drops a PULL_RESP that carries one). A body with a
   #   budget is answered within it, in Java's offer order, with remainder.
+  #   A budgeted text pull from the link holder of a space held here whose
+  #   asker lacks nothing of it is answered too, with no delta and a
+  #   remainder of 0 (srad/replica-caught-up.md 22.2): the E3 cover of SPEC
+  #   7.3, where before it drew nothing. An unbudgeted pull still draws
+  #   nothing, and so does a displaced-claim answer (it names only some
+  #   entries, so a 0 there would not mean the asker lacks nothing).
   #
   # Existing frames and records only: DIGEST in, PULL_RESP (Bodies.PullResp
   # over SpaceWire.SyncDelta) out.
@@ -78,6 +84,9 @@ module AgentSpaces
     def digests_answered = @state_lock.synchronize { @digests_answered }
 
     def pull_resps_sent = @state_lock.synchronize { @pull_resps_sent }
+
+    # Of those, the answers to an equal budgeted pull: no delta, remainder 0 (22.2).
+    def equal_pull_answers = @state_lock.synchronize { @equal_pull_answers }
 
     # Other members' DIGESTs this peer answered for its displaced claims made
     # here (owner decision 1 of 2026-11-23), and those dropped past
@@ -107,6 +116,7 @@ module AgentSpaces
       @signed_states = {}
       @digests_answered = 0
       @pull_resps_sent = 0
+      @equal_pull_answers = 0
       @displaced_digest_answers = 0
       @relayed_answers_paced = 0
       @answer_buckets = {}
@@ -212,11 +222,16 @@ module AgentSpaces
         used += bytes.bytesize + overhead
       end
       @state_lock.synchronize { only.nil? ? @digests_answered += 1 : @displaced_digest_answers += 1 }
-      return if deltas.empty?
+      # a budgeted pull of a space held here: remainder names it, 0 when the asker lacks nothing of it (22.2)
+      equal = deltas.empty? && only.nil? && !remainder.nil? && !remainder.empty?
+      return if deltas.empty? && !equal
 
       body = Peer.pull_resp_body(deltas, remainder)
       only.nil? ? send_frame("PULL_RESP", body, sender) : send_addressed("PULL_RESP", body, sender)
-      @state_lock.synchronize { @pull_resps_sent += 1 }
+      @state_lock.synchronize do
+        @pull_resps_sent += 1
+        @equal_pull_answers += 1 if equal
+      end
     end
 
     # The delta of one space against the partner's text digest, within room

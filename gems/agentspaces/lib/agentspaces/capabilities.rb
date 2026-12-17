@@ -32,7 +32,10 @@ module AgentSpaces
   #   JS-V-05); OrderedLog#take submits a claim command to the advertised
   #   leader and observes the commit through the space.
   # - DataQueryClient, AssetInvocations: the agent side of the connector
-  #   protocol (aspace:cap/data-query and aspace:cap/asset-invoke, JS-C-14).
+  #   protocol (aspace:cap/data-query and aspace:cap/asset-invoke, JS-C-14),
+  #   with typed results (DataQueryClient#items, SPEC §6.1a).
+  # - Schemas: data cards and the schema-card resolver and checker a typed
+  #   read applies by default (srad/a2ui-remix.md RMX-O-08).
   #
   # The Raft voter, the fleet-wide join modes, reduces, and the connector
   # runtime stay in Java (and TypeScript).
@@ -45,4 +48,5 @@ require_relative "capabilities/aggregate"
 require_relative "capabilities/semantic"
 require_relative "capabilities/remote"
 require_relative "capabilities/connect"
+require_relative "capabilities/schemas"
 require_relative "capabilities/ordered"

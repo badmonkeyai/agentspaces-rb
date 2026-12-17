@@ -1440,12 +1440,13 @@ class PdtTest < Minitest::Test
     assert_equal 1, sent.size
     rumor = load(sent[0][1])
     ad = load(load(rumor["payload"])["adBytes"])
-    assert_equal({ "wire.appcard" => "2", "wire.horizon" => "1", "wire.session" => "1", "wire.recordless" => "1" },
-                 ad["resourceHints"])
+    assert_equal({ "wire.appcard" => "2", "wire.horizon" => "1", "wire.session" => "1", "wire.recordless" => "1",
+                   "space.standing" => "1", "space.catching" => "*" }, ad["resourceHints"])
     peer.channel_auth = :signed
     peer.introduce
     ad = load(load(load(sent[1][1])["payload"])["adBytes"])
-    assert_equal({ "wire.appcard" => "2", "wire.horizon" => "1", "wire.recordless" => "1" }, ad["resourceHints"])
+    assert_equal({ "wire.appcard" => "2", "wire.horizon" => "1", "wire.recordless" => "1", "space.standing" => "1",
+                   "space.catching" => "*" }, ad["resourceHints"])
   end
 
   def test_a_recordless_renew_merges_over_a_held_record_and_waits_for_a_missing_one

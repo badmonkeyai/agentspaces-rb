@@ -470,6 +470,29 @@ class LinkLivenessTest < Minitest::Test
     assert_equal 1, sync["states"].size
   end
 
+  # srad/replica-caught-up.md 22.2: an equal budgeted pull draws an empty
+  # answer with a remainder of 0, the E3 cover, as Java's answerPull now
+  # gives; an unbudgeted one and one of a space not held here draw nothing.
+  def test_an_equal_budgeted_pull_is_answered_with_a_remainder_of_zero
+    seed, dialled, = digest_pair
+    2.times { |i| dialled.space("tasks").write(LinkRound::Job.new(topic: "job #{i}"), lease: "10m") }
+    answers = []
+    seed.define_singleton_method(:handle) do |env, relayed: false|
+      answers << Wire.decode_body("PULL_RESP", env["body"]) if env["kind"] == "PULL_RESP"
+      super(env, relayed: relayed)
+    end
+    equal = { "space:tasks" => dialled.text_digest("tasks") }
+    seed.send(:send_frame, "DIGEST", Wire.digest_body(equal, budget: 1 << 20), dialled.identity.peer_id)
+    assert_equal 1, answers.size, "an equal budgeted pull is answered"
+    assert_equal [{}, { "space:tasks" => 0 }], [answers[0]["deltas"], answers[0]["remainder"]]
+    assert_equal 1, dialled.equal_pull_answers
+    seed.send(:send_frame, "DIGEST", Wire.digest_body(equal), dialled.identity.peer_id)
+    seed.send(:send_frame, "DIGEST", Wire.digest_body({ "space:other" => "".b }, budget: 1 << 20),
+              dialled.identity.peer_id)
+    assert_equal 1, answers.size, "an unbudgeted pull and a space not held here draw nothing"
+    assert_equal [1, 3], [dialled.equal_pull_answers, dialled.digests_answered]
+  end
+
   def test_the_answer_bodies_have_the_reference_bytes
     plain = hex("pull_resp_body_cbor")
     resp = Wire.decode_body("PULL_RESP", plain)

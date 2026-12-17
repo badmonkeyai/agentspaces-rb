@@ -583,6 +583,63 @@ class WarrantsTest < Minitest::Test
     assert_nil revoked.claim_of(owner)
   end
 
+  # SPEC 7.4 rule two, the store race, in a warranted group (Java's noteOutbidCompletion): the reader's take keeps
+  # the entry over a rival's claim stamped later at the same epoch, admitted when it arrived, then hears the rival's
+  # completion. Its own founder, reader and rival: Wire's HLC is per node and process-wide.
+  def displaced_completion_race(seed)
+    founder = self.class.id("#{seed}-f")
+    reader = self.class.id("#{seed}-r")
+    rival = self.class.id("#{seed}-x")
+    _, _, (f, r) = fleet(founder, reader, rival, founder: founder)
+    f.warrants.write_book(spaces: { "jobs" => "guarded" }, roles: { "worker" => ["Takes jobs", ["take jobs any"]] })
+    [reader, rival].each { |i| f.warrants.grant(W.peer_subject(i.peer_id), ["worker"]) }
+    job = f.write_entry("jobs", "Job#v1", { "n" => 1 })
+    space_id = f.states[job]["record"]["spaceId"]
+    take = lambda do |identity, at|
+      holder = agent(identity)
+      AgentSpaces::Wire.signed_claim(
+        AgentSpaces::Wire.take_claim(job, space_id, 1, "#{at}:0:#{holder}", holder, 0.0, T0 + 60_000), identity
+      )
+    end
+    r.fold_claim(job, take.call(reader, T0 + 1))
+    r.fold_claim(job, take.call(rival, T0 + 2)) # stamped later: the reader's claim displaces it
+    assert_equal agent(reader), r.claim_of(job)&.fetch("holder")
+    completion = AgentSpaces::Wire.sign_state(f.states[job].merge("completed" => true), rival, nil, T0 + 3)
+    [f, r, rival, job, completion]
+  end
+
+  def take_refusals(peer) = peer.warrants.index.refusals.counts.select { |k, _| k.start_with?("jobs|take|") }.values.sum
+
+  def test_an_admitted_displaced_holders_completion_is_noted_and_acknowledged
+    _, r, _, job, completion = displaced_completion_race("outbid-admitted")
+    r.fold_state(completion)
+    refute r.states[job]["completed"], "the displaced completion itself stays dropped"
+    assert r.knows_displaced_completion?(job), "the admitted rival's completion is noted"
+    error = assert_raises(ArgumentError) { r.complete_entry("jobs", job, holder: agent(r.identity), epoch: 1) }
+    assert_match(/acknowledged/, error.message)
+    assert_equal 1, r.acknowledged_completions
+    assert_equal 0, take_refusals(r)
+  end
+
+  # The rival's role is revoked after its claim merged: its completion is judged a TAKE at its claim's stamp (D65),
+  # refused, and neither noted for the reader's take nor counted as a duplicate once the reader did the work.
+  def test_an_unadmitted_displaced_holders_completion_is_neither_noted_nor_counted
+    f, r, rival, job, completion = displaced_completion_race("outbid-unadmitted")
+    subject = W.peer_subject(rival.peer_id)
+    f.warrants.revoke(subject)
+    assert r.warrants.index.grant(subject, T0).revokes?
+    r.fold_state(completion)
+    refute r.states[job]["completed"]
+    refute r.knows_displaced_completion?(job), "a revoked holder's completion is no evidence"
+    assert_equal 1, take_refusals(r), "the completion was judged and refused"
+    r.complete_entry("jobs", job, holder: agent(r.identity), epoch: 1) # the reader does the work, raising nothing
+    assert_equal 0, r.acknowledged_completions
+    assert r.states[job]["completed"]
+    r.fold_state(completion) # heard again after the reader completed: still no duplicate
+    assert_equal 0, r.duplicate_completions
+    assert_equal 2, take_refusals(r)
+  end
+
   def test_a_hinted_grant_and_a_proven_delegation_count_at_every_replica
     invite = self.class.id("invite-2")
     cred = credential(FOUNDER, invite, MEMBER_ID.peer_id, T0 + DAY)

@@ -403,7 +403,9 @@ module AgentSpaces
     # peer's claim holds the entry present, the completion is noted so the
     # take acknowledges it instead of doing the work; when this peer already
     # completed with its own work, it is the duplicate rule three counts. A
-    # revoked holder's completion is no evidence.
+    # revoked or unadmitted holder's completion is no evidence: in a warranted
+    # group the holder must be admitted to TAKE the entry at its claim's own
+    # stamp (D65), as Java's admitsEntry judges it.
     def note_outbid_completion(entry_id, proof, received)
       return unless received["completed"]
 
@@ -435,6 +437,8 @@ module AgentSpaces
       record = dto["record"] || {}
       certificate = proof["holderCertificate"] || {}
       return if @revocations.refuses?(displaced["holder"], certificate["agentPublicKey"], signing_ms(dto, nil))
+      # SPEC 7.5a, D65: in a warranted group, the holder must be admitted to TAKE the entry at its claim's own stamp
+      return unless @warrants.nil? || @warrants.admits_displaced_completion(proof, record)
       return unless record["spaceId"] == displaced["spaceId"] && Wire.verify_claim_proof(proof)
       return unless verify_state(dto, record, proof)
 

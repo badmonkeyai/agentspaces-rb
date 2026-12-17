@@ -84,6 +84,8 @@ Either instance can take the order, because both run the same agent.
 - A pure-Ruby wire peer for MRI 3.3 or newer and JRuby 10, checked against the shared golden vectors.
 - The agent DSL, the capability clients, persistent values on refs, and readers for databases on refs.
 - Gems for JRuby, Rails, RubyLLM tools, and MCP, and the `agentspaces` command line.
+- A caught-up signal per space (SPEC §7.3): `space.await_caught_up("30s")`, `on_caught_up { }` and
+  `replica_status` tell a program when its replica holds what the group holds.
 - Dials `tcp`, `tls`, `ws`, `wss`, `http`, and `https`, with session attestation.
 - It does not run every feature of the Java core yet. [What Ruby supports](docs/scope.md) lists what it runs today and what is on the Ruby roadmap.
 

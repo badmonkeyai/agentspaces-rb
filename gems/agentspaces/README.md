@@ -212,6 +212,8 @@ Cards follow SPEC v0.1.32 (AppCard origin and formats, 2026-11-09). The peer rea
 - **Forks.** A peer records the pid that started it. A forked child closes the connections it inherited without a word to the remote, and any use of an inherited peer raises `AgentSpaces::ForkError`, naming `AgentSpaces.after_fork`.
 - **Keys.** `Identity.load_or_create(dir)` writes `peer.key` (PKCS#8 DER, owner-only, atomic rename) and `peer.pub`, the layout a Java peer reads, and refuses a key file others can read. `inspect`, `to_s`, and `pp` of an identity print its PeerID and nothing secret.
 
+- **Caught up.** A space opens `CATCHING_UP` and turns `CAUGHT_UP` once its seed answers a pull of it with nothing left out, or after 30 seconds with no seed that holds it, or at a 5-minute ceiling (SPEC §7.3). `space.await_caught_up("30s")` waits for it and answers false at the timeout; `space.on_caught_up { }` runs once when it turns, at once if it has; `space.replica_status` names the reason. A link that was down for 2 minutes or more makes it catch up again. A seed whose card says it is still catching up the space does not count, unless the whole group restarted and 30 seconds passed (the detail then ends `(group restart)`). The peer advertises its own standing the same way; `peer.caught_up_standing = false` turns that off.
+
 ## The command line
 
 ```

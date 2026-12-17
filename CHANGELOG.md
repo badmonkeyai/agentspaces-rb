@@ -5,6 +5,70 @@ which follows the AgentSpaces core.
 
 ## Unreleased: 0.8.0
 
+- **Caught-up: fallback hardening and the equal pull** (SPEC §7.3, v0.1.43; srad/replica-caught-up.md §22, §23,
+  §25; Java's `CatchUpRule`, `StandingHints` and `GossipBus.answerPull`). In the fallback only covers received from
+  its start on count; the rule keeps each member's latest cover and its time. `StandingHints` reads `space.fallback`
+  (`FALLBACK`, not trusted, as `CATCHING`) and encodes it (`fallback_value`). A space turned here by the fallback stays
+  in `space.catching` and is named in `space.fallback` until a re-arm. When a space's fallback begins with no turn the
+  seed is pulled again at once (`CatchUp` `refresh:`), since this client runs no periodic rounds and a whole-group
+  restart would else wait for the ceiling. A `PULL_RESP` with `remainder` 0 and no delta is now E3. The seed's
+  budgeted text pull of a space held here whose asker lacks nothing is answered with no delta and a remainder of 0
+  (`equal_pull_answers`). All 42 traces replay. Tests: `test/caught_up_test.rb`, `test/link_liveness_test.rb`, each hunk
+  red with it reverted.
+
+- **Caught-up: the seed is pulled again when its card stops listing a space still catching up here**
+  (srad/replica-caught-up.md §21). This client runs no periodic rounds, so a pull answered while the seed caught up
+  (a void cover) was its last: the live mixed case left it holding only the seed's stale copy until the ceiling.
+  `Peer#catch_up_seed_turned`, from `accept_peer_ad`. Test: `test/caught_up_test.rb` (the re-pull case), red with
+  the hook removed.
+- **Caught-up step 2: the standing hints** (SPEC §7.3, Standing, v0.1.42; srad/replica-caught-up.md §3.5, §16,
+  §19; Java's `StandingHints` and `CatchUpRule.standing`). A member that is itself still catching up no longer covers
+  this replica. `AgentSpaces::StandingHints` is the codec (`catching_value`, sorted by UTF-16 code units; `lists?`;
+  `standing`). The rule gains trusted covers, the holder filter, the keeper rule over keepers not catching, the
+  group-restart fallback (`CatchUpTransition#fallback`, detail `(group restart)`) and the new `next_deadline`; all 37
+  traces replay. The self-advertisement carries `space.standing=1` and `space.catching` (`*` until first judged; a
+  pulled space with no `Space` counts as catching), judged on the `:catch_up` duty at most once a second, and a change
+  introduces the peer again; `peer.caught_up_standing = false` advertises neither. The seed's card hints are read into
+  the rule before its admission and on every pass, and a new card from the seed is read at once. Tests:
+  `test/caught_up_test.rb` (28, 6 new), each hunk red with it removed; `bootstrap_test.rb` and `pdt_test.rb` expect the
+  two hints in the self-advertisement.
+- **The replica caught-up signal** (SPEC §7.3, The caught-up state; srad/replica-caught-up.md §5; Java's
+  `CatchUpRule` and `CatchUp`). A space now tells a program when its replica holds what the group holds.
+  `Space#replica_state` answers `"CATCHING_UP"` or `"CAUGHT_UP"`; `replica_status` adds the reason (`LOCAL`,
+  `PENDING`, `COVERED`, `ALONE`, `CEILING`), `since_ms`, the covers, the holders and a detail. `on_caught_up { }` runs
+  once (at once when already caught up) and returns its remover; `on_replica_state { |state| }` sees every
+  transition; `await_caught_up(timeout)` returns true or false and never raises on a timeout. Every Space over one
+  name on a peer shares one state. The rule is `catch_up.rb` (`CatchUpRule`), pure, and replays all 25 traces of
+  `tools/conformance/caughtup/caughtup.json` (copied to `test/caughtup.json` by `tools/conformance/caughtup/sync.sh`).
+  The evidence is E3 (`peer_catch_up.rb`): a pull answer that names the space makes the seed a holder, and covers the
+  replica when it left nothing of the space out (no `remainder`, or 0). The view is the seed while the link is up,
+  with its card's `space.keeper=1`; a seed that leaves the space out is not a holder, and the lone bound (30 s) then
+  applies. The ceiling is 5 min and the re-arm wait 2 min, judged by the loop's `:catch_up` duty. Bounds:
+  `peer.caught_up = CaughtUpSettings.new(...)` or `Space.new(peer, name, caught_up: ...)`. This client runs no
+  periodic anti-entropy rounds and speaks no probe hashes, so there is no catch-up pace to hold. Tests:
+  `caught_up_test.rb` (22), each hunk red with it removed.
+
+- **Typed results and schema cards, the reader side** (SPEC §6.1a; srad/a2ui-remix.md RMX-O-08, §6.8 Phase C decision
+  2; the port of the Python client). `Connect.canonical_hash(asset, parameters, accepts)` adds the result forms to the
+  hash (golden `data_query_accepts_canonical_hash`); `SchemaRef`, `Item` and `Page` are records in Java's order, so the
+  typed `DataResult`, `AssetChange` and `AssetInvocationResult` encode as Java's bytes (golden `data_result_items_cbor`,
+  `asset_change_item_cbor`, `asset_invocation_result_item_cbor`) and read back with their values' types kept (the value
+  rules: `Connect.typed_value`); a typed field a reader cannot read is dropped. `DataQueryClient#items(card, parameters,
+  timeout:, schema:, check:)` asks for items only when the card lists them in `results` (and `schema:<iri>@<version>`
+  when naming one) and accepts an answer only from the card's issuer; `Fetched` gains `writer`, `findings`, `items` and
+  `values`. `Connect.canonical_json` (RFC 8785), `schema_digest` and `verify_bundle` match Java's (golden
+  `data_card_canonical_json`, `data_card_digest`). The new `Capabilities::Schemas` holds `DataCard` (`conformsTo`),
+  `SchemaCard` and `SchemaCards`: resolve by IRI and version (schema cards read by query from their issuer, unchecked,
+  or from a bundle), verify the digest, the T2 conflict rule over the cards live now, the T5 cache by IRI, version and
+  digest, and `check` (the issuer from the result's verified writer, `not-declared`, `digest`, a `schema` finding per
+  item; `unresolved` stands). A typed read through a card is checked by default: a result with an `issuer`,
+  `not-declared` or `digest` finding is refused whole (`error_code` `untrusted-result`), an item that fails its schema is
+  left out. Opt out with `check: false` or `DataQueryClient.new(..., check_schemas: false)`. Ruby holds JSON Schema as
+  its one canonical form (a Malli, Avro, Iceberg, CSVW, Parquet or Turtle card is `unresolved`) and hosts no schema
+  cards. **Fix:** `canonical_hash` appended to the caller's asset name when it was an unfrozen String (a card's asset
+  name), so a fetch through a card wrote its query under a corrupted asset; it now hashes a copy. Tests:
+  `typed_results_test.rb` (5), `schema_cards_test.rb` (10).
+
 - **Warrants: an act is judged at its own time** (srad/authorization.md D65; SPEC §7.5a, draft; Java's
   `WarrantRules.countsFor`). A grant counts for an act when it is live on the judge's clock, or when it names at least one
   role and was live at the act's own time, before now; a revocation (no roles) counts for no act, whenever stamped. A
@@ -14,6 +78,11 @@ which follows the AgentSpaces core.
   and a merged take. Local acts are judged as they happen. `Binding#end_grant(subject)` (Java's `GroupWarrants.end`)
   ends a subject's roles without disowning its past acts: the same roles from 30 days ago until now, under a 30-day
   lease. No wire change. Tests: `warrants_test.rb`, the five golden `act` cases and two behaviour tests.
+- **Warrants judge a displaced holder's completion** (SPEC §7.4 rule two, the store race; §7.5a, D65; Java's
+  `ReplicatedSpace.noteOutbidCompletion`). In a warranted group, a completion heard from the holder of a claim this
+  replica's claim displaced is evidence only when that holder is admitted to TAKE the entry at its claim's own stamp
+  (`Binding#admits_displaced_completion`, checked after the revocation view). A refused one is neither noted for this
+  peer's take nor counted as a duplicate. No wire change. Tests: `warrants_test.rb`, two store-race tests.
 - **PDT is event-driven: it runs on the peer's loop, and no application calls `tick`** (srad/agentspaces-pdt.md §10.3c,
   the Ruby subsection; Java's `Pdt.joinLoop`). Before, nothing in the library drove `PDT::Pdt`: a writer whose
   application never called `Pdt#tick` never renewed its heads, never cancelled the ones it superseded, and never retried a

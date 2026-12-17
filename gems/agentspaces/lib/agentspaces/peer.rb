@@ -332,6 +332,7 @@ module AgentSpaces
       channel = @channel
       @channel = nil
       channel&.close
+      catch_up_view_moved
       wake_fold_waiters
       @threads.each { |t| t.join(2) unless t == Thread.current }
       @threads.clear
@@ -372,7 +373,7 @@ module AgentSpaces
     # millisecond, and each introduction's gossip item id is new.
     def introduce
       now = now_ms
-      hints = @resource_hints.merge(@wire_hints)
+      hints = standing_hints.merge(@resource_hints).merge(@wire_hints)
       hints = hints.merge(Session::HINT => "1") if @channel_auth == :session
       issued = issue_ms("peer:#{@identity.peer_id}", [hints.sort, SELF_AD_TTL].hash, now - (now % 1000))
       item = @state_lock.synchronize { @last_peer_item = [now, @last_peer_item.to_i + 1].max }
@@ -1342,6 +1343,7 @@ module AgentSpaces
           # the relay we declare, so members behind other seeds reach us.
           @seed_peer = sender
           @resource_hints["relay.via"] = sender
+          catch_up_view_moved
           introduce
           serving_moved unless @warrants.nil? # D29: a closed space served to the seed now gets its round
         end
@@ -1380,7 +1382,7 @@ module AgentSpaces
         end
       when Wire::KIND_GROUP_AD then on_group_ad(body)
       when "RUMOR" then on_rumor(Wire.decode_body(kind, body))
-      when "PULL_RESP" then on_pull_resp(Wire.decode_body(kind, body))
+      when "PULL_RESP" then on_pull_resp(Wire.decode_body(kind, body), sender)
       else
         @ignored_kinds[kind.to_s] += 1
       end
@@ -1642,6 +1644,7 @@ module AgentSpaces
         rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
           channel.close
           @channel = nil if @channel.equal?(channel)
+          catch_up_view_moved # the seed left the view while the link is down
           break unless @running && @seed && reconnect
         end
       end
@@ -1817,22 +1820,29 @@ module AgentSpaces
     # A PULL_RESP: its deltas fold, then a budgeted pull whose answer left
     # states out asks again (SPEC annex I.6, RE-L-03), when the answer
     # changed something here.
-    def on_pull_resp(resp)
+    # An answer that left nothing of a space out covers this replica of it
+    # (E3, SPEC 7.3; peer_catch_up.rb).
+    def on_pull_resp(resp, sender = nil)
       changes = change_count
-      fold_pull_resp(resp)
+      undecodable = []
+      fold_pull_resp(resp, undecodable)
+      catch_up_pull_evidence(sender, resp, undecodable)
       continue_budgeted_pulls(resp["remainder"], change_count > changes)
     end
 
     # One delta per stream. A delta that does not decode drops alone, and
     # the peer folds the rest of the response (HLC round four, 2026-11-08 (D5)):
     # a space delta counts in deltas_undecodable, any other in malformed_frames.
-    def fold_pull_resp(resp)
+    def fold_pull_resp(resp, undecodable = [])
       resp["deltas"].each do |stream, delta_bytes|
         next if delta_bytes.empty?
 
         if stream.start_with?("space:")
           sync = space_delta(delta_bytes, "SpaceWire.SyncDelta")
-          next if sync.nil?
+          if sync.nil?
+            undecodable << stream
+            next
+          end
 
           (sync["claims"] || {}).each { |entry_id, signed| fold_claim(entry_id, signed) }
           (sync["states"] || []).each { |dto| fold_state(dto) }
@@ -1958,6 +1968,10 @@ module AgentSpaces
         @session_peers << ad["issuer"]
       else
         @session_peers.delete(ad["issuer"])
+      end
+      if ad["issuer"] == @seed_peer
+        catch_up_view_moved # the seed's keeper and standing hints are read now
+        catch_up_seed_turned(held, ad)
       end
     rescue CBOR::Error, TypeError
       nil

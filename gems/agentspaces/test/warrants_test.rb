@@ -178,7 +178,7 @@ class WarrantsTest < Minitest::Test
 
   def test_this_suite_reads_every_warrants_vector
     keys = GOLDEN.keys.grep(/\Awarrants_/)
-    assert_equal 19, keys.size
+    assert_equal 20, keys.size
     read = GOLDEN["warrants_cases"].filter_map { |c| c["vector"] } +
            %w[warrants_permission_cases warrants_permission_malformed warrants_roles_hint warrants_cases]
     assert_empty keys - read
@@ -388,6 +388,98 @@ class WarrantsTest < Minitest::Test
     assert judge(index, OTHER_ID, W::TAKE, "jobs").permitted
     index.offer_book(book(version: 3), T0)
     refute judge(index, OTHER_ID, W::TAKE, "jobs").permitted
+  end
+
+  # ---------------------------------------------------------------- person subjects (SPEC 7.5a)
+
+  ANA = OpenSSL::Digest::SHA256.hexdigest("https://idp.example.org|ana")
+
+  def analyst_book(signer = FOUNDER, version: 1, now: T0, **kw)
+    kw[:roles] ||= { "analyst" => ["Acknowledges alerts", []],
+                     "worker" => ["Takes jobs", ["take jobs any", "write ledger"]] }
+    book(signer, version: version, now: now, **kw)
+  end
+
+  # Items 1 and 2: the subject is person: and the SHA-256 hex of issuer|sub; a grant naming a built-in role for it
+  # is undecodable; the spec's vector decodes, verifies, re-encodes byte for byte and is valid for the founder.
+  def test_a_person_subject_is_the_digest_of_issuer_and_sub_and_names_custom_roles_only
+    ana = W.person_subject("https://idp.example.org", "ana")
+    assert_equal "person:#{ANA}", ana
+    assert W.person_subject?(ana)
+    assert W.subject?(ana)
+    refute W.person_subject?("person:#{ANA.upcase}")
+    refute W.person_subject?("person:#{ANA[0...63]}")
+    refute W.subject?("person:ana@example.org")
+    assert_raises(W::Error) { W.person_subject("", "ana") }
+    assert_raises(W::Error) { W.person_subject("https://idp.example.org", "") }
+    assert_equal ["analyst"], W.new_grant(FOUNDER, GROUP, ana, ["analyst"], T0).roles.to_a
+    W::BUILT_IN.each do |role|
+      assert_raises(W::Error, role) { W.new_grant(FOUNDER, GROUP, ana, ["analyst", role], T0) }
+    end
+    data = hex("warrants_role_grant_person_cbor")
+    grant = W::RoleGrant.read(data)
+    assert_equal data, grant.encode
+    assert grant.verifies?
+    assert_equal ana, grant.subject
+    assert_equal ["analyst"], grant.roles.to_a
+    assert_nil W.grant_refusal(grant, W::FOUNDER)
+    assert grant.live_at?(W.instant_nanos("2026-01-02T00:00:00Z") / 1_000_000)
+    built_in = grant.to_map.merge("roles" => ["member"])
+    assert_raises(W::Error) { W::RoleGrant.from_map(built_in) }
+  end
+
+  # Items 3 and 5: a person grant is looked up only (person_roles: the live counted grant's roles the counted book
+  # defines with no permission; empty with no book), and no agent, peer or delegation holds anything under it.
+  def test_a_person_grant_is_looked_up_only_and_never_gives_an_agent_a_right
+    ana = W.person_subject("https://idp.example.org", "ana")
+    index = W::Index.new(GROUP, FOUNDER.peer_id)
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, ana, %w[analyst worker], T0), T0)
+    assert_equal [], index.person_roles(ana, T0).to_a, "no book: nothing"
+    index.offer_book(analyst_book, T0)
+    assert_equal ["analyst"], index.person_roles(ana, T0).to_a, "a role with permissions never counts for a person"
+    assert_raises(ArgumentError) { index.person_roles(W.peer_subject(MEMBER_ID.peer_id), T0) }
+    assert_equal [], index.person_roles(W.person_subject("https://idp.example.org", "bo"), T0).to_a
+    assert_equal [], index.person_roles(ana, T0 + (7 * DAY)).to_a, "expired"
+    [FOUNDER, MEMBER_ID, OTHER_ID].each do |who|
+      refute_includes index.roles(agent(who), T0), "analyst"
+      refute_includes index.roles(agent(who), T0), "worker"
+      refute_includes index.subjects_of(agent(who), T0), ana
+    end
+    refute judge(index, MEMBER_ID, W::TAKE, "jobs").permitted
+    refute judge(index, MEMBER_ID, W::WRITE, "ledger").permitted
+    assert_equal W::NONE, index.standing(MEMBER_ID.peer_id, T0)
+    assert_equal [W.peer_subject(FOUNDER.peer_id)], index.officers(T0)
+    assert_raises(W::Error, "a book never lists a person as an officer") { analyst_book(officers: [ana]) }
+    # D46: a steward's revocation does not outrank the founder's person grant
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, W.peer_subject(STEWARD_ID.peer_id), ["steward"], T0), T0)
+    index.offer_grant(W.new_grant(STEWARD_ID, GROUP, ana, [], T0 + 1, version: 2), T0 + 1)
+    assert_equal ["analyst"], index.person_roles(ana, T0 + 1).to_a
+    # D65: ended (same roles, notAfter now), then revoked
+    ended = W::RoleGrant.new(group: GROUP, subject: ana, roles: ["analyst"], book: 1, version: 3,
+                             issued_at: "#{T0 + DAY}:0:#{FOUNDER.peer_id}",
+                             not_before: W.instant_text(T0 + DAY - W::MAX_GRANT_LIFETIME_MILLIS),
+                             not_after: W.instant_text(T0 + DAY), issuer: FOUNDER.peer_id,
+                             issuer_key: FOUNDER.public_raw).signed(FOUNDER)
+    index.offer_grant(ended, T0 + DAY)
+    assert_equal [], index.person_roles(ana, T0 + DAY).to_a, "ended"
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, ana, ["analyst"], T0 + DAY, version: 4), T0 + DAY)
+    assert_equal ["analyst"], index.person_roles(ana, T0 + DAY).to_a
+    index.offer_grant(W.new_grant(FOUNDER, GROUP, ana, [], T0 + DAY + 1, version: 5), T0 + DAY + 1)
+    assert_equal [], index.person_roles(ana, T0 + DAY + 1).to_a, "revoked"
+    assert_equal T0 + DAY + 1 + W::DEFAULT_GRANT_LIFETIME_MILLIS, index.held_until(ana)
+    assert_nil index.held_until(W.person_subject("https://idp.example.org", "bo"))
+  end
+
+  # Item 4: the roles hint never carries a person grant; a reader refuses a hint that does.
+  def test_the_roles_hint_never_carries_a_person_grant
+    person = W.new_grant(FOUNDER, GROUP, W.person_subject("https://idp.example.org", "ana"), ["analyst"], T0)
+    worker = W::RoleGrant.read(hex("warrants_role_grant_cbor"))
+    assert_raises(W::Error) { W.hint([person]) }
+    assert_raises(W::Error) { W.hint([worker, person]) }
+    text = [cbor([person.to_map])].pack("m0").tr("+/", "-_").delete("=")
+    assert_raises(W::Error) { W.read_hint(text) }
+    text = [cbor([worker.to_map, person.to_map])].pack("m0").tr("+/", "-_").delete("=")
+    assert_raises(W::Error) { W.read_hint(text) }
   end
 
   # ---------------------------------------------------------------- a warranted group of Ruby peers
@@ -660,5 +752,74 @@ class WarrantsTest < Minitest::Test
     assert_equal %w[member worker], m.warrants.roles
     clock.advance(DAY) # the delegation expires: the hinted grant names a subject the member no longer proves
     assert_equal ["member"], f.warrants.index.roles(agent(MEMBER_ID), T0 + DAY)
+  end
+
+  # Items 4 and 6: the signer refuses a person grant of a role with permissions, writes one of a role without, a
+  # member's replica looks it up, and no peer carries it in its roles hint, even one handed to it.
+  def test_a_person_grant_is_written_and_looked_up_but_never_hinted
+    ana = W.person_subject("https://idp.example.org", "ana")
+    handed = W.new_grant(FOUNDER, GROUP, ana, ["analyst"], T0)
+    worker = W.new_grant(FOUNDER, GROUP, W.peer_subject(MEMBER_ID.peer_id), ["worker"], T0)
+    network = AgentSpaces::Testing::Network.new
+    clock = AgentSpaces::Testing::TestClock.new(T0)
+    f = FleetPeer.new(network, FOUNDER, clock)
+    m = FleetPeer.new(network, MEMBER_ID, clock)
+    f.enable_warrants
+    m.enable_warrants(grants: [handed, worker])
+    assert_equal [worker], W.read_hint(m.resource_hints[W::ROLES_HINT]), "the handed person grant is not hinted"
+    f.introduce
+    m.introduce
+    f.warrants.write_book(spaces: { "jobs" => "guarded" },
+                          roles: { "analyst" => ["Acknowledges alerts", []], "worker" => ["Takes jobs", ["take jobs any"]] })
+    refused = assert_raises(ArgumentError) { f.warrants.grant(ana, ["worker"]) }
+    assert_includes refused.message, "worker"
+    f.warrants.grant(ana, ["analyst"])
+    assert_equal ["analyst"], m.warrants.index.person_roles(ana, clock.call * 1000).to_a
+    [f, m].each do |p|
+      hinted = p.resource_hints[W::ROLES_HINT]
+      next if hinted.nil?
+
+      W.read_hint(hinted).each { |g| refute W.person_subject?(g.subject) }
+    end
+    refute_includes m.warrants.roles, "analyst"
+  end
+
+  # Item 6 (task 3fd3cc49): a revocation's notAfter and its entry's lease reach the latest notAfter held for the
+  # subject, so a replica that joins at day 29 counts the revocation; at day 31 both have lapsed.
+  def test_a_revocation_is_kept_until_the_revoked_grant_would_have_expired
+    _, clock, (f,) = fleet(FOUNDER)
+    f.warrants.write_book(spaces: { "jobs" => "guarded" }, roles: { "worker" => ["Takes jobs", ["take jobs any"]] })
+    subject = W.peer_subject(OTHER_ID.peer_id)
+    month = f.warrants.grant(subject, ["worker"], lifetime_ms: W::MAX_GRANT_LIFETIME_MILLIS)
+    clock.advance(60_000)
+    revocation = f.warrants.revoke(subject)
+    assert revocation.revokes?
+    assert_operator revocation.not_after_ms, :>=, month.not_after_ms, "it lives as long as the grant it revokes"
+    held = f.states.values.find { |d| d["record"]["type"] == W::GRANT_TYPE && W::RoleGrant.read(f.payload_of(d)) == revocation }
+    assert_operator AgentSpaces::Peer.lease_of(held)["expiresAtMillis"], :>=, month.not_after_ms
+
+    clock.advance(29 * DAY)
+    fresh = joined(f, clock, "fresh-at-day-29")
+    now = (clock.call * 1000).to_i
+    assert fresh.warrants.index.grant(subject, now).revokes?, "day 29: the fresh replica counts the revocation"
+    refute_includes fresh.warrants.index.roles(OTHER_ID.agent("app"), now), "worker"
+
+    clock.advance(2 * DAY)
+    later = joined(f, clock, "fresh-at-day-31")
+    now = (clock.call * 1000).to_i
+    refute_nil later.warrants.book
+    assert_nil later.warrants.index.grant(subject, now), "day 31: both lapsed with the grant's expiry"
+    refute_includes later.warrants.index.roles(OTHER_ID.agent("app"), now), "worker"
+  end
+
+  # A replica that joins now: it receives the states the founder still holds under a live lease, as anti-entropy
+  # forwards them, the book first.
+  def joined(founder, clock, seed)
+    now = (clock.call * 1000).to_i
+    peer = FleetPeer.new(AgentSpaces::Testing::Network.new, self.class.id(seed), clock)
+    peer.enable_warrants
+    live = founder.states.values.select { |d| AgentSpaces::Peer.lease_of(d)["expiresAtMillis"].to_i > now }
+    live.sort_by { |d| d["record"]["type"] == W::BOOK_TYPE ? 0 : 1 }.each { |d| peer.fold_state(d) }
+    peer
   end
 end

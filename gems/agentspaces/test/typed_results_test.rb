@@ -18,8 +18,7 @@ require_relative "test_helper"
 require_relative "support/typed_host"
 require "agentspaces/capabilities"
 
-# Typed results from Ruby (SPEC §6.1a, srad/a2ui-remix.md RMX-O-08 and
-# RMX-T-09), the port of the Python client's typed-record tests in
+# Typed results from Ruby (SPEC §6.1a), the port of the Python client's typed-record tests in
 # test_connect.py: accepts moves the canonical hash only when it names a
 # form; SchemaRef, Item and Page encode as Java's records under the golden
 # vectors and Java's bytes read back with their values' types kept; the

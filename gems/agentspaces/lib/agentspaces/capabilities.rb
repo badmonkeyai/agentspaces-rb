@@ -35,7 +35,7 @@ module AgentSpaces
   #   protocol (aspace:cap/data-query and aspace:cap/asset-invoke, JS-C-14),
   #   with typed results (DataQueryClient#items, SPEC §6.1a).
   # - Schemas: data cards and the schema-card resolver and checker a typed
-  #   read applies by default (srad/a2ui-remix.md RMX-O-08).
+  #   read applies by default (SPEC §6.1a).
   #
   # The Raft voter, the fleet-wide join modes, reduces, and the connector
   # runtime stay in Java (and TypeScript).

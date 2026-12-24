@@ -21,7 +21,7 @@ require "monitor"
 module AgentSpaces
   module Capabilities
     # The reader side of data cards and schema cards (SPEC §6.1a,
-    # srad/a2ui-remix.md §6.3.5 and §6.3.6, RMX-O-08), the Ruby twin of
+    # "Schema cards and data cards"), the Ruby twin of
     # Java's DataCard, SchemaCard and SchemaCards and of the Python client's
     # capabilities.schemas:
     #
@@ -150,8 +150,8 @@ module AgentSpaces
       end
 
       # A typed result as a reader's default check leaves it
-      # (srad/a2ui-remix.md §6.8, Phase C decision 2), the rule of the feed's
-      # AssetBindings.checked: SchemaCards#check with the result entry's
+      # (SPEC §6.1a, "Resolving and trust"), the rule every reader
+      # of typed results applies: SchemaCards#check with the result entry's
       # verified writer as the issuer, the queried card as the data card, and
       # an aggregate's items not checked as records. A result with an issuer,
       # not-declared or digest finding is refused whole (no items, error_code

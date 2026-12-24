@@ -71,6 +71,10 @@ module AgentSpaces
     PEER_PREFIX = "peer:"
     AGENT_PREFIX = "agent:"
     DELEGATION_PREFIX = "delegation:"
+    # A person subject (SPEC 7.5a "Person subjects", draft, 2026-12-20): person: and the SHA-256, in lower-case
+    # hex, of the UTF-8 text issuer|sub. Looked up only: a person never acts on the fabric, so no agent is judged
+    # under it (Java's WarrantRules.PERSON_PREFIX).
+    PERSON_PREFIX = "person:"
     PEER_ASKS = "*"
 
     READ = "read"
@@ -251,9 +255,35 @@ module AgentSpaces
       text?(subject) && subject.start_with?(DELEGATION_PREFIX) && SHA256_HEX.match?(subject[DELEGATION_PREFIX.size..])
     end
 
-    def subject?(subject) = peer_subject?(subject) || agent_subject?(subject) || delegation_subject?(subject)
+    # The subject that names a person by the pair a trusted door proved (Java's WarrantRules.personSubject):
+    # person: and the SHA-256 hex of the UTF-8 text issuer|sub, so no name or email reaches the warrants space.
+    def person_subject(issuer, sub)
+      require!(text?(issuer) && !issuer.empty?, "a person subject needs an issuer")
+      require!(text?(sub) && !sub.empty?, "a person subject needs a sub")
+      PERSON_PREFIX + OpenSSL::Digest::SHA256.hexdigest("#{issuer}|#{sub}".encode(Encoding::UTF_8).b)
+    end
+
+    # Whether the text is person:<64 lower-case hex>: looked up only, custom roles only, never an acting subject, a
+    # signer, an officer or a grant of the aspace:roles hint.
+    def person_subject?(subject)
+      text?(subject) && subject.start_with?(PERSON_PREFIX) && SHA256_HEX.match?(subject[PERSON_PREFIX.size..])
+    end
+
+    def subject?(subject)
+      peer_subject?(subject) || agent_subject?(subject) || delegation_subject?(subject) || person_subject?(subject)
+    end
 
     def names_signer?(subject, peer) = subject == peer_subject(peer) || subject.start_with?("#{AGENT_PREFIX}#{peer}/")
+
+    # Whether a person grant's role counts under a book (Java's WarrantRules.personRole): the book defines it as a
+    # custom role that carries no permission. A built-in role never does, and a role that carries a permission never
+    # counts for a person, whatever book named it when the grant was signed.
+    def person_role?(role, book)
+      return false if book.nil? || BUILT_IN.include?(role)
+
+      custom = book.roles[role]
+      !custom.nil? && custom.grants.empty?
+    end
 
     def split_agent(agent)
       peer, local = agent.to_s.split("/", 2)
@@ -728,7 +758,8 @@ module AgentSpaces
                      issuer_key:, sig: nil)
         Warrants.require!(Warrants.text?(group) && !group.empty?, "grant.group is a GroupID")
         Warrants.require!(Warrants.subject?(subject),
-                          "grant.subject is peer:<PeerID>, agent:<AgentID> or delegation:<sha-256 hex>: #{subject}")
+                          "grant.subject is peer:<PeerID>, agent:<AgentID>, delegation:<sha-256 hex> or " \
+                          "person:<sha-256 hex>: #{subject}")
         roles = roles.to_a
         Warrants.require!(roles.size <= MAX_GRANT_ROLES, "grant.roles names at most #{MAX_GRANT_ROLES} roles: #{roles.size}")
         roles.each { |r| Warrants.require!(Warrants.text?(r), "grant.roles lists text") }
@@ -739,6 +770,10 @@ module AgentSpaces
         end
         Warrants.require!(!roles.include?(OFFICER) || !Warrants.delegation_subject?(subject),
                           "an officer is a peer: or agent: subject, never a delegation")
+        # a person: grant names custom roles only (SPEC 7.5a, "Person subjects"; Java's RoleGrant)
+        if Warrants.person_subject?(subject)
+          roles.each { |r| Warrants.require!(!BUILT_IN.include?(r), "a person: subject names custom roles only, never #{r}") }
+        end
         Warrants.long!(book, "grant.book", 0)
         Warrants.long!(version, "grant.version", 1)
         Warrants.require!(!Wire.hlc_decode(issued_at).nil?, "grant.issuedAt is an HLC stamp: #{issued_at.inspect}")
@@ -940,7 +975,10 @@ module AgentSpaces
     def hint(grants)
       grants = grants.to_a
       require!(!grants.empty? && grants.size <= MAX_HINT_GRANTS, "the roles hint carries 1 to #{MAX_HINT_GRANTS} grants: #{grants.size}")
-      grants.each { |g| require!(!g.sig.nil?, "the roles hint carries signed grants only") }
+      grants.each do |g|
+        require!(!g.sig.nil?, "the roles hint carries signed grants only")
+        require!(!person_subject?(g.subject), "the roles hint never carries a person: grant")
+      end
       data = CBOR.dump(grants.map(&:to_map))
       require!(data.bytesize <= MAX_HINT_BYTES, "the roles hint holds at most #{MAX_HINT_BYTES} bytes: #{data.bytesize}")
       [data].pack("m0").tr("+/", "-_").delete("=").force_encoding(Encoding::UTF_8)
@@ -961,7 +999,10 @@ module AgentSpaces
       grants = items.map { |item| RoleGrant.from_map(item) }
       require!(CBOR.dump(grants.map(&:to_map)) == data.b, "the roles hint is not in the wire encoding")
       require!(!grants.empty? && grants.size <= MAX_HINT_GRANTS, "the roles hint carries 1 to #{MAX_HINT_GRANTS} grants: #{grants.size}")
-      grants.each { |g| require!(!g.sig.nil?, "the roles hint carries signed grants only") }
+      grants.each do |g|
+        require!(!g.sig.nil?, "the roles hint carries signed grants only")
+        require!(!person_subject?(g.subject), "the roles hint never carries a person: grant")
+      end
       grants
     end
 
@@ -1274,6 +1315,31 @@ module AgentSpaces
         officer?(agent, now_ms, v) ? out << OFFICER : out.delete(OFFICER)
         out << MEMBER unless Warrants.observer_only?(granted)
         out.uniq.sort
+      end
+
+      # The roles a person holds now (Java's WarrantsIndex.personRoles; SPEC 7.5a draft, 2026-12-20): of the counted
+      # grant of its person: subject, when it is live, each role the counted book defines as a custom role with no
+      # permission; empty with no live grant or no counted book. A lookup only: no agent, peer or delegation is judged
+      # under a person subject (subjects_of), so it admits no act, gives no standing and never rides the hint.
+      def person_roles(subject, now_ms)
+        raise ArgumentError, "not a person: subject: #{subject}" unless Warrants.person_subject?(subject)
+
+        v = view_at(now_ms)
+        g = v.newest[subject]
+        return [] if g.nil? || g.revokes? || v.book.nil? || !g.live_at?(now_ms)
+
+        g.roles.select { |role| Warrants.person_role?(role, v.book) }.sort
+      end
+
+      # The latest notAfter (ms) of every grant this index holds for a subject, from any signer, counted or not: how
+      # long a revocation of it must be kept (task 3fd3cc49; Java's WarrantsIndex.heldUntil); nil when none is held.
+      def held_until(subject)
+        @lock.synchronize do
+          by_signer = @grants[subject]
+          next nil if by_signer.nil?
+
+          by_signer.values.flatten.map(&:not_after_ms).max
+        end
       end
 
       # ---------------------------------------------------------------- judging
@@ -1951,7 +2017,8 @@ module AgentSpaces
         @claims_held_pending = 0
         @claims_judged_late = 0
         peer.wire_hints[AUTHZ_HINT] = AUTHZ_HINT_VALUE
-        carried = Warrants.fit_hint(@sourced.select { |g| g.group == peer.group })
+        # a person: grant never rides the roles hint (SPEC 7.5a, "Person subjects")
+        carried = Warrants.fit_hint(@sourced.select { |g| g.group == peer.group && !Warrants.person_subject?(g.subject) })
         return if carried.empty?
 
         @published_hint = Warrants.hint(carried)
@@ -2330,12 +2397,17 @@ module AgentSpaces
       end
 
       def grant(subject, roles, lifetime_ms: DEFAULT_GRANT_LIFETIME_MILLIS, agent_name: "ruby")
+        refuse_permission_bearing(subject, roles) if Warrants.person_subject?(subject)
+        return revoke_kept(subject, lifetime_ms, agent_name) if roles.to_a.empty?
+
         g = sign_grant(subject, roles, lifetime_ms: lifetime_ms)
         @peer.write_entry(SPACE, GRANT_TYPE, g.to_map, agent_name: agent_name,
                                                       lease_millis: [1, g.not_after_ms - @peer.now_ms].max)
         g
       end
 
+      # Revokes a subject's roles: a newer grant naming none, for DEFAULT_GRANT_LIFETIME or until the latest grant
+      # held for the subject would have expired, whichever is later (task 3fd3cc49).
       def revoke(subject, agent_name: "ruby") = grant(subject, [], agent_name: agent_name)
 
       # Ends a subject's roles without disowning its past acts (srad/authorization.md D65; Java's
@@ -2364,6 +2436,35 @@ module AgentSpaces
       end
 
       private
+
+      # Task 3fd3cc49 (SPEC 7.5a draft, Revocations; Java's GroupWarrants.revoke): a revocation is kept until every
+      # grant it revokes would have expired. Its notAfter reaches the latest notAfter this replica holds for the
+      # subject (at most MAX_GRANT_LIFETIME from now, the record's own bound), and its entry's lease reaches that
+      # instant even past the bound, so a replica that joins later never finds the revoked grant alone.
+      def revoke_kept(subject, lifetime_ms, agent_name)
+        now = @peer.now_ms
+        revoked = index&.held_until(subject) || now
+        life = Integer(lifetime_ms)
+        life = [revoked - now, MAX_GRANT_LIFETIME_MILLIS].min if revoked - now > life
+        g = sign_grant(subject, [], lifetime_ms: life)
+        kept = [g.not_after_ms, revoked].max - now
+        @peer.write_entry(SPACE, GRANT_TYPE, g.to_map, agent_name: agent_name, lease_millis: [1, kept].max)
+        g
+      end
+
+      # A person: grant names custom roles without permissions only (SPEC 7.5a, "Person subjects"; Java's
+      # GroupWarrants.refusePermissionBearing): the signer refuses a role the counted book gives permissions. A
+      # built-in role is refused by the record itself.
+      def refuse_permission_bearing(subject, roles)
+        counted = index&.book(@peer.now_ms)
+        roles.to_a.each do |role|
+          custom = counted&.roles&.[](role)
+          next if custom.nil? || custom.grants.empty?
+
+          raise ArgumentError, "a person: grant names custom roles without permissions only; #{role} carries " \
+                               "#{custom.grants.size} permission(s) in book v#{counted.version} (#{subject})"
+        end
+      end
 
       def agent_of(agent) = agent || "#{@peer.identity.peer_id}/#{PEER_ASKS}"
 
@@ -2462,7 +2563,8 @@ module AgentSpaces
           g if (mine.include?(subject) || subject.start_with?("#{AGENT_PREFIX}#{me}/")) && !@index.held_in_space?(g)
         end
         @sourced.each do |g|
-          next if g.group != @peer.group || grants.include?(g) || @index.held_in_space?(g)
+          next if g.group != @peer.group || grants.include?(g) || @index.held_in_space?(g) ||
+                  Warrants.person_subject?(g.subject)
 
           counted = @index.grant(g.subject, now)
           grants << g if counted.nil? || (g.newest_key <=> counted.newest_key) >= 0

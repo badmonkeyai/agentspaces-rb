@@ -48,8 +48,8 @@ which follows the AgentSpaces core.
   periodic anti-entropy rounds and speaks no probe hashes, so there is no catch-up pace to hold. Tests:
   `caught_up_test.rb` (22), each hunk red with it removed.
 
-- **Typed results and schema cards, the reader side** (SPEC §6.1a; srad/a2ui-remix.md RMX-O-08, §6.8 Phase C decision
-  2; the port of the Python client). `Connect.canonical_hash(asset, parameters, accepts)` adds the result forms to the
+- **Typed results and schema cards, the reader side** (SPEC §6.1a, "Schema cards and data cards", the check on by
+  default with an opt-out; the port of the Python client). `Connect.canonical_hash(asset, parameters, accepts)` adds the result forms to the
   hash (golden `data_query_accepts_canonical_hash`); `SchemaRef`, `Item` and `Page` are records in Java's order, so the
   typed `DataResult`, `AssetChange` and `AssetInvocationResult` encode as Java's bytes (golden `data_result_items_cbor`,
   `asset_change_item_cbor`, `asset_invocation_result_item_cbor`) and read back with their values' types kept (the value

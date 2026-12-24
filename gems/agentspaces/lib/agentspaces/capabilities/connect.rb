@@ -36,7 +36,7 @@ module AgentSpaces
     # card's issuer. Readers drop the fields they do not know (JS-F-06). The
     # connector half (ConnectorRuntime) stays in Java and TypeScript.
     #
-    # Typed results (SPEC §6.1a, srad/a2ui-remix.md RMX-O-08): DataQuery's
+    # Typed results (SPEC §6.1a): DataQuery's
     # accepts in the canonical hash, SchemaRef, Item and Page as records in
     # Java's order, DataQueryClient#items through a card, and the data card's
     # canonical JSON (RFC 8785) and sha256: digest. A typed answer read
@@ -73,7 +73,7 @@ module AgentSpaces
       # and the ops of a typed AssetChange.
       ITEMS = "items"
       RESULTS = "results"
-      # Choosing a schema (srad/a2ui-remix.md §6.3.6 L4): the accepts entry's prefix and the refusal's code.
+      # Choosing a schema (SPEC §6.1a, accepts): the accepts entry's prefix and the refusal's code.
       SCHEMA_ACCEPT = "schema:"
       UNKNOWN_SCHEMA = "unknown-schema"
       UPSERT = "upsert"
@@ -497,7 +497,7 @@ module AgentSpaces
     # economics observable: cache_hits is money the abstraction returned.
     #
     # Typed results read through a card are checked by default
-    # (srad/a2ui-remix.md §6.8, Phase C decision 2): schema_cards is the
+    # (SPEC §6.1a, "Resolving and trust"): schema_cards is the
     # resolver (by default one over this client's peer, reading each schema
     # card by query, unchecked), check_schemas: false turns the check off for
     # every read, and schema_timeout bounds each schema card query.
@@ -575,7 +575,7 @@ module AgentSpaces
       # forms.
       #
       # schema (a SchemaRef) names one of the data card's conformsTo schemas
-      # (srad/a2ui-remix.md §6.3.6 L4): the query names items and
+      # (SPEC §6.1a): the query names items and
       # schema:<iri>@<version> in accepts, and the provider answers in that
       # schema or refuses with the error_code unknown-schema.
       #

@@ -18,8 +18,8 @@ require_relative "test_helper"
 require_relative "support/typed_host"
 require "agentspaces/capabilities"
 
-# Data cards, schema cards and the default check from Ruby (SPEC §6.1a;
-# srad/a2ui-remix.md RMX-O-08, §6.8 Phase C decision 2, §10.38 T2 and T5),
+# Data cards, schema cards and the default check from Ruby (SPEC §6.1a,
+# "Resolving and trust"; Java's conflict and digest-reuse rules),
 # the port of the Python client's test_schema_cards.py and
 # test_schema_default_check.py on the reader side. DataQueryClient#items
 # through a card checks a typed result with SchemaCards#check by default: a

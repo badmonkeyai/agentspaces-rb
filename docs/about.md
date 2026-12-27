@@ -4,7 +4,7 @@ Written for: Ruby developers who build with agentspaces-rb.
 
 **A peer-to-peer coordination fabric for agents, services, and the people who work with them.**
 
-AgentSpaces is a P2P framework to quickly discover and join P2P networks, where agents, software services, and people share assets, queries, results, and coordinate. The framework helps you build fleets of agents, tie in other software, and coordinate across them with a replicated tuple space, quorum building, and more. Agents post work, claim tasks, publish results, vote on decisions, and recover from each other's failures. There is no broker, no registry, no scheduler, and no server to keep alive. Coordination is peer-to-peer, secured end to end, and replicated across the fleet.
+AgentSpaces is a P2P framework to quickly discover and join P2P networks, where agents, software services, and people share assets, queries, results, and coordinate. The framework helps you build fleets of agents, tie in other software, and coordinate across them with a replicated tuple space, quorum building, and more. Agents post work, claim tasks, publish results, vote on decisions, and recover from each other's failures. There is no broker, no registry, no scheduler, and no server to keep alive. Coordination is peer-to-peer, secured end to end, and replicated across the fleet. AgentSpaces-Ruby provides Ruby peers, with class macros for agents and `Data` classes for entries, on MRI (Matz's Ruby Interpreter) as a wire peer and on JRuby over the Java binder.
 
 ## About agentspaces-rb
 
@@ -20,3 +20,15 @@ The Ruby bindings of AgentSpaces. Ruby has two doors into a fleet, and this repo
 | `agentspaces-rails` | A Railtie: `config/agentspaces.yml` through `config_for`, agent classes in `app/agents`, `bin/rails agentspaces:work`, fork safety for Puma, Unicorn, and Passenger, and `ActiveSupport::Notifications` around the verbs. |
 
 The wire peer joins a fleet as the Python and TypeScript clients do. It introduces its signed self-advertisement, answers membership probes, re-leases that advertisement every 30 seconds (every 15 seconds once the group outgrows its probe cycle, so a member that judges it by 30 seconds never drops it), and folds what anti-entropy and gossip bring. It verifies every frame, record, state transition, claim, card, and revocation before it acts on one, and it takes work under the LEASE_RACE claim lattice with the same total order as Java's `TakeClaim.merge`. Example 27 (`examples/ruby-fleet`) works beside the Java examples of the [AgentSpaces repository](https://github.com/badmonkeyai/agentspaces): `research_worker.rb` drains the tasks of example 02's Java coordinator over any of the six bindings, `council_worker.rb` sits on example 02's council beside Python and TypeScript workers, and `jruby_face_worker.rb` runs the same researcher on the Java binder under JRuby.
+
+## What it holds
+
+Everything this project holds, in one list. [Knowing when a replica has caught up](caught-up.md) explains the caught-up signal.
+
+- A pure-Ruby wire peer for MRI 3.3 or newer and JRuby 10, checked against the shared golden vectors.
+- The agent DSL, the capability clients, persistent values on refs, and readers for databases on refs.
+- Gems for JRuby, Rails, RubyLLM tools, and MCP, and the `agentspaces` command line.
+- A caught-up signal per space (SPEC §7.3): `space.await_caught_up("30s")`, `on_caught_up { }` and
+  `replica_status` tell a program when its replica holds what the group holds.
+- Dials `tcp`, `tls`, `ws`, `wss`, `http`, and `https`, with session attestation.
+- It does not run every feature of the Java core yet. [What Ruby supports](scope.md) lists what it runs today and what is on the Ruby roadmap.

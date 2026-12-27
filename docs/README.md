@@ -18,3 +18,4 @@ The README is short by design: what this is, the quick start, and how to add it 
 | [What Ruby supports](scope.md) | Ruby developers who build with agentspaces-rb, and anyone who compares the clients | What the MRI wire peer runs today, and what is on the Ruby roadmap, beside the Python and TypeScript clients and the Java core. |
 | [Releasing](releasing.md) | maintainers who release the gems | The five gems share one version, `AgentSpaces::VERSION` in `gems/agentspaces/lib/agentspaces/version.rb`, which follows the AgentSpaces core. |
 | [Contributing and security](contributing-and-security.md) | contributors | See CONTRIBUTING.md and the code of conduct. |
+| [Knowing when a replica has caught up](caught-up.md) | Ruby developers who build with agentspaces-rb | `space.await_caught_up`, `on_caught_up`, `replica_status`, and `caught_up_standing` (SPEC §7.3). |

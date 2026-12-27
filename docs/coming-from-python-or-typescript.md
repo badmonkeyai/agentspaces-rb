@@ -2,6 +2,8 @@
 
 Written for: Ruby developers who build with agentspaces-rb.
 
+A side-by-side table that maps the Python and TypeScript APIs you know to their Ruby forms.
+
 | Python | TypeScript | Ruby |
 |---|---|---|
 | `@entry("shop.Order#v1")` on a dataclass | an entry class | `Order = AgentSpaces::Entry.define("shop.Order#v1", order_id: String, ...)` |

@@ -1,7 +1,5 @@
 # JRuby
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 ```ruby
 require "agentspaces/jruby"
 

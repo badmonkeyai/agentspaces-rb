@@ -1,6 +1,6 @@
 # agentspaces-rb (Ruby)
 
-**AgentSpaces for Ruby**, from Bad Monkey AI. A Ruby peer is a real member of a peer-to-peer fleet: class macros name the work an agent takes, entries are `Data` classes, and the same agent classes run on MRI as a wire peer and on JRuby over the Java binder.
+**AgentSpaces for Ruby.** AgentSpaces is Bad Monkey AI's open-source peer-to-peer coordination framework for AI agents and services, and with these gems a Ruby peer is a real member of its fleet: class macros name the work an agent takes, entries are `Data` classes, and the same agent classes run on MRI as a wire peer and on JRuby over the Java binder.
 
 ## Quick start: build your first agent in Ruby
 
@@ -92,14 +92,15 @@ Either instance can take the order, because both run the same agent.
 gem install agentspaces
 ```
 
-Until the gem is on RubyGems.org, run from a clone: `export RUBYLIB=$PWD/agentspaces-rb/gems/agentspaces/lib`. [Rails](docs/rails.md) and [JRuby](docs/jruby.md) add the other gems.
+[Rails](docs/rails.md) and [JRuby](docs/jruby.md) add the other gems.
 
 ## Where to read next
 
-1. **[The developer guide](https://www.badmonkey.ai/agentspaces/developer-guide.html#ol-ruby)**: its Ruby section maps these gems onto the Java chapters.
-2. **[The Ruby guide](https://www.badmonkey.ai/agentspaces/ruby-guide.html)**: a newcomer's walk from a first agent to capabilities, Rails, and values that change.
+1. **[Ruby in the developer guide](https://badmonkey.ai/agentspaces/developer-guide-other-languages.html#ol-ruby)**: its Ruby section maps these gems onto the Java chapters.
+2. **[The Ruby guide](https://badmonkey.ai/agentspaces/ruby-guide.html)**: a newcomer's walk from a first agent to capabilities, Rails, and values that change.
 3. **[The examples](examples/)**: a Ruby worker that drains a Java coordinator, and the council worker.
-4. **[The documents](docs/README.md)**: everything this README leaves out, one topic per document, each with the reader it is written for.
+4. **[The AgentSpaces packages map](https://badmonkey.ai/agentspaces/packages.html)**: every open package on one page, by layer and language, with its guides and repository.
+5. **[The documents](docs/README.md)**
 
 ## License
 

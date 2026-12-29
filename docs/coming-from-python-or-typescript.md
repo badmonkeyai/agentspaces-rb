@@ -1,7 +1,5 @@
 # Coming from Python or TypeScript
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 A side-by-side table that maps the Python and TypeScript APIs you know to their Ruby forms.
 
 | Python | TypeScript | Ruby |

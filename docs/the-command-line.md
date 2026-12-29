@@ -1,7 +1,5 @@
 # The command line
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 ```
 agentspaces id [keystore]                    print the PeerID of a keystore, creating it when absent
 agentspaces check <file-or-dir>...           load agent classes without a peer, check every clause, print the cards

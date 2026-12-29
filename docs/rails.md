@@ -1,7 +1,5 @@
 # Rails
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 ```ruby
 # Gemfile
 gem "agentspaces-rails"

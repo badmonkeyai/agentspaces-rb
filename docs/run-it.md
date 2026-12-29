@@ -1,7 +1,5 @@
 # Run it
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 ```
 cd agentspaces-rb
 bundle install

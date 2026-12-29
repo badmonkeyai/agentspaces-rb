@@ -1,7 +1,5 @@
 # Knowing when a replica has caught up
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 A space opened after a restart starts empty, or with what it kept, and anti-entropy fills it over later rounds. A program that reads a space at start and acts on what it does not find should first wait until its replica holds what the group holds. The caught-up signal (SPEC §7.3) tells it when.
 
 ```ruby

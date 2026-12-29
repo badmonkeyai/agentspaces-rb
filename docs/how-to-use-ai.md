@@ -1,7 +1,5 @@
 # How to use AI with AgentSpaces
 
-Written for: Ruby developers who build with agentspaces-rb.
-
 At the end of this section you will have run four fleets inside one Ruby process, over in-memory peers, with no Java, no network, and no model key:
 
 - an agent on one peer that completes work a second peer writes;

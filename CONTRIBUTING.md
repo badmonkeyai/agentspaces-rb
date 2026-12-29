@@ -32,8 +32,8 @@ the Java libraries the JRuby face binds live in the
 - **Ruby idiom first, mirrored names second.** Entries are `Data`, numbers
   are seconds, matchers are ranges and arrays; option names are the Java
   annotation attributes in snake_case.
-- **Stdlib first.** The core gem depends on `logger` alone. Anything heavier
-  goes in an optional gem.
+- **Stdlib first.** The core gem depends on `logger` and `bigdecimal` alone, two
+  former default gems that current Rubies bundle. Anything heavier goes in an optional gem.
 - **Nothing from the wire becomes code.** Decode through the registry, load
   configuration with `YAML.safe_load`, never `const_get` a wire string.
 
